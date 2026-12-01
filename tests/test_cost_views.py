@@ -176,8 +176,8 @@ class FakeViews:
         return [dict(property_id=PROPERTY, account_name='Owner', total_cost=7, build_count=3, components=[])]
 
 
-def test_account_and_property_endpoints_totals_and_validation():
-    c = client(FakeViews())
+def test_account_and_property_endpoints_totals_and_validation(monkeypatch):
+    c = client(FakeViews(), monkeypatch)
     assert c.get('/metrics/accounts?period=all').json()['total'] == 7
     assert c.get('/metrics/property-costs?period=all').json()['properties'][0]['account_name'] == 'Owner'
     assert c.get(f'/metrics/account/{ACCOUNT}?period=mtd').json()['properties'][0]['builds'] == []
