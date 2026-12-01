@@ -12,6 +12,7 @@ Fixes vs ChatGPT output:
 
 from __future__ import annotations
 
+import hmac
 import os
 import uuid
 from datetime import datetime, timezone
@@ -76,12 +77,12 @@ CONSOLE_API_TOKEN = os.environ.get("CONSOLE_API_TOKEN", "")
 
 
 def require_auth(authorization: str = Header(default="")) -> None:
-    if not CONSOLE_API_TOKEN:
-        return  # Dev mode: no token set, pass through
+    if not CONSOLE_API_TOKEN.strip():
+        raise HTTPException(status_code=503, detail="Cost Console authentication unavailable")
     if not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="Missing Authorization header")
     token = authorization.removeprefix("Bearer ").strip()
-    if token != CONSOLE_API_TOKEN:
+    if not hmac.compare_digest(token.encode(), CONSOLE_API_TOKEN.encode()):
         raise HTTPException(status_code=403, detail="Invalid token")
 
 

@@ -28,7 +28,7 @@ def test_averages_zero_fill_reached_months_but_never_include_unreached_months():
 def test_empty_inventory():
     assert reporting.monthly_property_result([]) == {"properties": [], "averages": []}
 
-def test_monthly_repository_and_api_are_read_only_and_additive():
+def test_monthly_repository_and_api_are_read_only_and_additive(monkeypatch):
     repo = Repository([[row("house", 1, 12)]])
     data = repo.monthly_property_costs()
     sql, params = repo.cursor.queries[0]
@@ -40,5 +40,5 @@ def test_monthly_repository_and_api_are_read_only_and_additive():
     assert "LEFT JOIN run_tree" in sql
     class Fake:
         def monthly_property_costs(self): return data
-    r = client(Fake()).get("/metrics/properties/monthly")
+    r = client(Fake(), monkeypatch).get("/metrics/properties/monthly")
     assert r.status_code == 200 and r.json()["averages"][0]["build"] == 12
