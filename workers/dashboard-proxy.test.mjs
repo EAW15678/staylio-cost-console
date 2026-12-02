@@ -55,7 +55,8 @@ test('the private binding receives only an approved reporting path without staff
   const result = await worker.fetch(request, bound, staff);
   assert.equal(result.status, 200);
   assert.equal(result.headers.get('Cache-Control'), 'private, no-store');
-  assert.deepEqual(backend.fetch.mock.calls[0].arguments, [
-    url, { headers: { Accept: 'application/json' }, redirect: 'error' },
-  ]);
+  const [backendRequest] = backend.fetch.mock.calls[0].arguments;
+  assert.equal(backendRequest.url, 'https://cost-console.internal/metrics/summary?period=7d');
+  assert.equal(backendRequest.redirect, 'error');
+  assert.deepEqual([...backendRequest.headers], [['accept', 'application/json']]);
 });

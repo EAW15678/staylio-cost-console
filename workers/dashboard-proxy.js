@@ -32,10 +32,12 @@ export default {
     }
     if (env.COST_BACKEND) {
       try {
-        const response = await env.COST_BACKEND.fetch(url.toString(), {
+        const backendUrl = new URL(url.pathname + url.search, 'https://cost-console.internal');
+        const backendRequest = new Request(backendUrl, {
           headers: { Accept: 'application/json' },
           redirect: 'error',
         });
+        const response = await env.COST_BACKEND.fetch(backendRequest);
         return new Response(response.body, { status: response.status, headers: RESPONSE_HEADERS });
       } catch {
         return error(502, 'Cost reporting is unavailable.');
