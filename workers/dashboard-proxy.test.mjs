@@ -28,9 +28,10 @@ test('forwards a signed-in workflow request with private response headers', asyn
   assert.deepEqual(await result.json(), { workflows: [] });
   assert.equal(result.headers.get('Cache-Control'), 'private, no-store');
   const [url, options] = upstream.mock.calls[0].arguments;
-  assert.equal(url.href, 'https://metrics.example.com/metrics/workflows?period=7d');
+  assert.equal(url, 'https://metrics.example.com/metrics/workflows?period=7d');
   assert.equal(options.headers.Authorization, 'Bearer synthetic-upstream-token');
-  assert.equal(options.redirect, 'error');
+  assert.equal(options.redirect, 'manual');
+  assert.equal(options.headers['Cache-Control'], 'no-store');
 });
 
 test('refuses missing upstream credentials and non-reporting requests', async (t) => {
@@ -40,4 +41,13 @@ test('refuses missing upstream credentials and non-reporting requests', async (t
   assert.equal((await worker.fetch(new Request('https://staff.example.com/health'), env, staff)).status, 404);
   assert.equal((await worker.fetch(new Request(request, { method: 'POST' }), env, staff)).status, 405);
   assert.equal(upstream.mock.callCount(), 0);
+});
+
+test('rejects an upstream redirect without forwarding its location', async (t) => {
+  const upstream = t.mock.method(globalThis, 'fetch', () => Response.redirect('https://other.example.com', 302));
+  const request = new Request('https://staff.example.com/metrics/summary');
+  const result = await worker.fetch(request, env, staff);
+  assert.equal(result.status, 502);
+  assert.equal(result.headers.get('Location'), null);
+  assert.equal(upstream.mock.callCount(), 1);
 });

@@ -1,5 +1,13 @@
-name = "staylio-console-metrics"
+name = "staylio-dashboard-proxy"
 main = "dashboard-proxy.js"
 compatibility_date = "2026-12-02"
 workers_dev = false
 preview_urls = false
+keep_vars = true
+
+[vars]
+STAFF_HOST = "console.staylio.ai"
+
+[[routes]]
+pattern = "console.staylio.ai/metrics/*"
+zone_name = "staylio.ai"

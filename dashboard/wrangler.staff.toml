@@ -1,0 +1,11 @@
+name = "staylio-console-staff-ui"
+compatibility_date = "2026-12-02"
+workers_dev = false
+preview_urls = false
+
+[[routes]]
+pattern = "console.staylio.ai/*"
+zone_name = "staylio.ai"
+
+[assets]
+directory = "./dist"
