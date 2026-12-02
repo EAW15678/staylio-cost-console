@@ -2,10 +2,8 @@ import { useState, useEffect } from "react";
 
 // Every number on this page comes from the Cost Console API, which reads the
 // pipeline's cost ledger (public.cost_events) read-only. Nothing here is sample data.
-const PROXY_BASE = 'https://dashboard-proxy.staylio.ai';
-
 async function apiFetch(path) {
-  const res = await fetch(`${PROXY_BASE}${path}`);
+  const res = await fetch(path, { cache: 'no-store', redirect: 'error' });
   if (!res.ok) throw new Error(`Cost data unavailable (${res.status}) for ${path.split('?')[0]}`);
   return res.json();
 }

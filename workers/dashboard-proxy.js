@@ -1,87 +1,56 @@
-const ALLOWED_ORIGINS = [
-  'https://dashboard.staylio.ai',
-  'https://console.staylio.ai',
-  'http://localhost:8080',
-  'http://localhost:5173',
-];
+const METRICS_PATHS = new Set([
+  '/metrics/summary', '/metrics/vendors', '/metrics/category', '/metrics/workflows',
+  '/metrics/timeseries', '/metrics/builds', '/metrics/builds/averages',
+  '/metrics/properties', '/metrics/properties/monthly', '/metrics/accounts',
+  '/metrics/property-costs',
+]);
+const DETAIL_PATH = /^\/metrics\/(property|account)\/[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
+const RESPONSE_HEADERS = {
+  'Content-Type': 'application/json',
+  'Cache-Control': 'private, no-store',
+  'X-Content-Type-Options': 'nosniff',
+};
 
-function isAllowedOrigin(origin) {
-  return origin && ALLOWED_ORIGINS.includes(origin);
-}
-
-function corsHeaders(origin) {
-  return {
-    'Access-Control-Allow-Origin': origin,
-    'Access-Control-Allow-Methods': 'GET, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type',
-  };
+function error(status, detail) {
+  return Response.json({ detail }, { status, headers: RESPONSE_HEADERS });
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
-    const origin = request.headers.get('Origin') || '';
-
-    if (request.method === 'OPTIONS') {
-      if (!isAllowedOrigin(origin)) {
-        return new Response(JSON.stringify({ detail: 'Origin not allowed.' }), {
-          status: 403,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
-      return new Response(null, { status: 204, headers: corsHeaders(origin) });
+    if (!env.STAFF_HOST || url.protocol !== 'https:' || url.host !== env.STAFF_HOST) {
+      return error(404, 'Not found.');
     }
-
-    if (origin && !isAllowedOrigin(origin)) {
-      return new Response(JSON.stringify({ detail: 'Origin not allowed.' }), {
-        status: 403,
-        headers: { 'Content-Type': 'application/json' },
-      });
+    if (!env.STAFF_ACCESS_AUD || ctx.access?.aud !== env.STAFF_ACCESS_AUD) {
+      return error(403, 'Staff sign-in required.');
     }
-
     if (request.method !== 'GET') {
-      return new Response(JSON.stringify({ detail: 'Method not allowed.' }), {
-        status: 405,
-        headers: { 'Content-Type': 'application/json' },
-      });
+      return error(405, 'Method not allowed.');
+    }
+    if (!METRICS_PATHS.has(url.pathname) && !DETAIL_PATH.test(url.pathname)) {
+      return error(404, 'Not found.');
+    }
+    const token = env.COST_CONSOLE_TOKEN?.trim();
+    if (!token || !env.COST_CONSOLE_URL) {
+      return error(503, 'Cost reporting is unavailable.');
     }
 
-    if (!url.pathname.startsWith('/metrics/')) {
-      return new Response(JSON.stringify({ detail: 'Not found.' }), {
-        status: 404,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    }
-
-    const upstreamUrl = env.COST_CONSOLE_URL + url.pathname + url.search;
-
-    let upstreamResponse;
     try {
-      upstreamResponse = await fetch(upstreamUrl, {
-        method: 'GET',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${env.COST_CONSOLE_TOKEN}`,
-        },
+      const upstream = new URL(env.COST_CONSOLE_URL);
+      if (upstream.protocol !== 'https:' || upstream.username || upstream.password) {
+        return error(503, 'Cost reporting is unavailable.');
+      }
+      upstream.pathname = url.pathname;
+      upstream.search = url.search;
+      upstream.hash = '';
+      const response = await fetch(upstream, {
+        headers: { Accept: 'application/json', Authorization: `Bearer ${token}` },
+        redirect: 'error',
+        cache: 'no-store',
       });
-    } catch (err) {
-      return new Response(JSON.stringify({ detail: 'Upstream request failed.' }), {
-        status: 502,
-        headers: {
-          'Content-Type': 'application/json',
-          ...(isAllowedOrigin(origin) ? corsHeaders(origin) : {}),
-        },
-      });
+      return new Response(response.body, { status: response.status, headers: RESPONSE_HEADERS });
+    } catch {
+      return error(502, 'Cost reporting is unavailable.');
     }
-
-    const body = await upstreamResponse.text();
-    return new Response(body, {
-      status: upstreamResponse.status,
-      headers: {
-        'Content-Type': 'application/json',
-        'Cache-Control': 'no-store',
-        ...(isAllowedOrigin(origin) ? corsHeaders(origin) : {}),
-      },
-    });
   },
 };
