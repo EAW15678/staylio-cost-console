@@ -43,12 +43,14 @@ export default {
       upstream.pathname = url.pathname;
       upstream.search = url.search;
       upstream.hash = '';
-      const response = await fetch(upstream, {
-        headers: { Accept: 'application/json', Authorization: `Bearer ${token}` },
-        redirect: 'error',
-        cache: 'no-store',
+      const response = await fetch(upstream.toString(), {
+        headers: { Accept: 'application/json', 'Cache-Control': 'no-store', Authorization: `Bearer ${token}` },
+        redirect: 'manual',
       });
-      return new Response(response.body, { status: response.status, headers: RESPONSE_HEADERS });
+      if (response.status >= 300 && response.status < 400) {
+        return error(502, 'Cost reporting is unavailable.');
+      }
+      return new Response(await response.text(), { status: response.status, headers: RESPONSE_HEADERS });
     } catch {
       return error(502, 'Cost reporting is unavailable.');
     }
