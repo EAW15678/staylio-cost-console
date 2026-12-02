@@ -41,3 +41,22 @@ test('refuses missing upstream credentials and non-reporting requests', async (t
   assert.equal((await worker.fetch(new Request(request, { method: 'POST' }), env, staff)).status, 405);
   assert.equal(upstream.mock.callCount(), 0);
 });
+
+test('the private binding receives only an approved reporting path without staff credentials', async (t) => {
+  const backend = { fetch: t.mock.fn(() => Response.json({ rows: [] })) };
+  const bound = { STAFF_HOST: env.STAFF_HOST, STAFF_ACCESS_AUD: env.STAFF_ACCESS_AUD, COST_BACKEND: backend };
+  const url = 'https://staff.example.com/metrics/summary?period=7d';
+  const request = new Request(url, {
+    headers: { Cookie: 'synthetic-cookie', 'Cf-Access-Jwt-Assertion': 'synthetic-assertion' },
+  });
+  assert.equal((await worker.fetch(request, bound, {})).status, 403);
+  assert.equal((await worker.fetch(new Request('https://staff.example.com/health'), bound, staff)).status, 404);
+  assert.equal(backend.fetch.mock.callCount(), 0);
+  const result = await worker.fetch(request, bound, staff);
+  assert.equal(result.status, 200);
+  assert.equal(result.headers.get('Cache-Control'), 'private, no-store');
+  const [backendRequest] = backend.fetch.mock.calls[0].arguments;
+  assert.equal(backendRequest.url, 'https://cost-console.internal/metrics/summary?period=7d');
+  assert.equal(backendRequest.redirect, 'error');
+  assert.deepEqual([...backendRequest.headers], [['accept', 'application/json']]);
+});
