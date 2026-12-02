@@ -1,0 +1,5 @@
+name = "staylio-console-metrics"
+main = "dashboard-proxy.js"
+compatibility_date = "2026-12-02"
+workers_dev = false
+preview_urls = false
