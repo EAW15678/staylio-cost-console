@@ -19,12 +19,17 @@ from __future__ import annotations
 
 import logging
 from contextlib import contextmanager
+from threading import BoundedSemaphore
 from typing import Any, Generator
 
 import psycopg
 from psycopg.rows import dict_row
 
 logger = logging.getLogger(__name__)
+
+# In the single-process deployment, reserve one of the reader role's five
+# database connections and share the remaining capacity across requests.
+_REPORTING_CONNECTIONS = BoundedSemaphore(4)
 
 TZ = "America/New_York"
 PERIODS = {"24h": "24 hours", "7d": "7 days", "30d": "30 days", "90d": "90 days"}
@@ -264,7 +269,9 @@ class ReportingRepository:
 
     @contextmanager
     def _cur(self) -> Generator[psycopg.Cursor, None, None]:
-        with psycopg.connect(self._dsn, row_factory=dict_row, connect_timeout=8) as conn:
+        with _REPORTING_CONNECTIONS, psycopg.connect(
+            self._dsn, row_factory=dict_row, connect_timeout=8
+        ) as conn:
             conn.read_only = True
             with conn.cursor() as cur:
                 cur.execute("SET LOCAL statement_timeout = '15s'")
