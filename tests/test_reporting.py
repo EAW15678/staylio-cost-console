@@ -1,9 +1,59 @@
 """Reporting reads the pipeline ledger read-only and never leaks connection details."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
+from threading import Barrier, Event, Lock
+from unittest.mock import Mock
+
 import pytest
 from fastapi.testclient import TestClient
 import main
 import reporting
 from reporting import window, PURPOSE_LABELS
+
+
+def test_dashboard_requests_share_a_reporting_connection_limit(monkeypatch):
+    start_requests = Barrier(8)
+    release_connections = Event()
+    slots_occupied = Event()
+    limit_exceeded = Event()
+    lock = Lock()
+    active_connections = 0
+
+    @contextmanager
+    def connect(*args, **kwargs):
+        nonlocal active_connections
+        with lock:
+            active_connections += 1
+            if active_connections == 4:
+                slots_occupied.set()
+            elif active_connections > 4:
+                limit_exceeded.set()
+        try:
+            assert release_connections.wait(timeout=5)
+            connection = Mock()
+            connection.cursor.return_value = nullcontext(Mock(fetchall=Mock(return_value=[])))
+            yield connection
+        finally:
+            with lock:
+                active_connections -= 1
+
+    def request_workflow_costs():
+        repository = reporting.ReportingRepository("test-only")
+        start_requests.wait(timeout=5)
+        return repository.purpose_spend()
+
+    monkeypatch.setattr(reporting.psycopg, "connect", connect)
+    with ThreadPoolExecutor(max_workers=7) as executor:
+        requests = [executor.submit(request_workflow_costs) for _ in range(7)]
+        try:
+            start_requests.wait(timeout=5)
+            assert slots_occupied.wait(timeout=5)
+            assert not limit_exceeded.wait(timeout=0.2)
+        finally:
+            release_connections.set()
+        assert [request.result(timeout=5) for request in requests] == [[]] * 7
+
+    assert active_connections == 0
 
 
 def test_window_periods_are_parameterised_and_eastern():
