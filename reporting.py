@@ -440,8 +440,9 @@ class ReportingRepository:
             vendors = [{"vendor_id": r["vendor_id"], "vendor_name": r["vendor_name"],
                         "builds_using": r["builds_using"], "cost_per_build": _num(r["cost_per_build"]),
                         "units_when_used": _num(r["units_when_used"], 1) if r["units_when_used"] is not None else None, "unit_name": r["unit_name"]} for r in rows]
-            return {"completed_linked_builds": builds, "cost_per_build": _num(sum(x["cost_per_build"] for x in vendors)),
-                    "vendors": vendors, **self.typical_components(period, start_date, end_date)}
+        # Release the first connection before the component breakdown requests another.
+        return {"completed_linked_builds": builds, "cost_per_build": _num(sum(x["cost_per_build"] for x in vendors)),
+                "vendors": vendors, **self.typical_components(period, start_date, end_date)}
 
     # --- properties -------------------------------------------------------
 
