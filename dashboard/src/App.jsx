@@ -48,15 +48,21 @@ function BuildHeadline({ costViews, error }) {
 }
 
 
-function MonthlyPropertyCosts() {
+function PropertyStatus({ status }) {
+  if (status !== 'inactive') return null;
+  return <span className="ml-2 inline-block rounded border border-[#687583] px-1.5 py-0.5 align-middle text-xs font-medium text-[#D8DEE5]">Inactive</span>;
+}
+
+function MonthlyPropertyCosts({ scopeQuery }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState(null);
   useEffect(() => {
     let active = true;
-    apiFetch('/metrics/properties/monthly').then(value => { if (active) setData(value); })
+    setData(null); setError(null);
+    apiFetch(`/metrics/properties/monthly?${scopeQuery}`).then(value => { if (active) setData(value); })
       .catch(e => { if (active) setError(e.message); });
     return () => { active = false; };
-  }, []);
+  }, [scopeQuery]);
   const columns = ['Month', 'Build', 'Social videos', 'Paid ads', 'Month total'];
   const cells = m => [`Month ${m.month_number}`, money(m.build), money(m.social_videos), money(m.paid_ads), money(m.month_total)];
   return (
@@ -73,7 +79,7 @@ function MonthlyPropertyCosts() {
               <p className="mt-3 text-xs text-[#ABB5C0]">Each average includes only properties that have reached that month, including zero-spend windows.</p>
             </div>
             {data.properties.map(p => <div key={p.property_id}>
-              <h3 className="mb-1 font-medium">{p.property_name}</h3>
+              <h3 className="mb-1 font-medium">{p.property_name}<PropertyStatus status={p.reporting_status} /></h3>
               <p className="mb-3 text-xs text-[#ABB5C0]">{p.account_name ?? '(No account recorded)'} · {p.first_build_at ? `First build: ${et(p.first_build_at)}` : 'No build recorded'}</p>
               {p.months.length > 0 && <Table cols={columns} rows={p.months} rowKey={m => m.month_number}
                 render={m => [<span title={`${et(m.starts_at)} – ${et(m.ends_at)} (end excluded)`}>Month {m.month_number}</span>, ...cells(m).slice(1)]} />}
@@ -244,6 +250,7 @@ function ErrorState({ message }) {
 
 export default function StaylioCostConsoleDashboard() {
   const [period, setPeriod] = useState('30d');
+  const [propertyScope, setPropertyScope] = useState('active');
   const [customStart, setCustomStart] = useState('');
   const [customEnd, setCustomEnd] = useState('');
   const [applied, setApplied] = useState(null);
@@ -258,29 +265,37 @@ export default function StaylioCostConsoleDashboard() {
   const [costViews, setCostViews] = useState(null);
   const [costViewsError, setCostViewsError] = useState(null);
 
-  const params = applied ? `start_date=${applied.start}&end_date=${applied.end}` : `period=${period}`;
+  const scopeQuery = `property_scope=${propertyScope}`;
+  const dateQuery = applied ? `start_date=${applied.start}&end_date=${applied.end}` : `period=${period}`;
+  const params = `${dateQuery}&${scopeQuery}`;
 
   useEffect(() => {
     if (period === 'custom' && !applied) return;
+    let active = true;
     setLoading(true); setError(null); setBuild(null); setProperty(null); setPropertyDetail(null);
     Promise.all([
-      apiFetch('/metrics/summary'),
+      apiFetch(`/metrics/summary?${scopeQuery}`),
       apiFetch(`/metrics/vendors?${params}`),
       apiFetch(`/metrics/workflows?${params}`),
       apiFetch(`/metrics/timeseries?${params}`),
       apiFetch(`/metrics/builds?${params}`),
-      apiFetch('/metrics/builds/averages?period=90d'),
+      apiFetch(`/metrics/builds/averages?period=90d&${scopeQuery}`),
       apiFetch(`/metrics/properties?${params}`),
     ]).then(([summary, vendors, purposes, series, builds, averages, properties]) => {
-      setData({ summary, vendors, purposes, series, builds, averages, properties }); setLoading(false);
-    }).catch(e => { setError(e.message); setLoading(false); });
-  }, [period, applied]);
+      if (active) { setData({ summary, vendors, purposes, series, builds, averages, properties }); setLoading(false); }
+    }).catch(e => { if (active) { setError(e.message); setLoading(false); } });
+    return () => { active = false; };
+  }, [params, scopeQuery, period, applied]);
 
   useEffect(() => {
     if (!property) return;
+    let active = true;
     setPropertyDetail(null);
-    apiFetch(`/metrics/property/${property}?${params}`).then(setPropertyDetail).catch(e => setPropertyDetail({ error: e.message }));
-  }, [property]);
+    apiFetch(`/metrics/property/${property}?${params}`)
+      .then(value => { if (active) setPropertyDetail(value); })
+      .catch(e => { if (active) setPropertyDetail({ error: e.message }); });
+    return () => { active = false; };
+  }, [property, params]);
 
   useEffect(() => {
     if (period === 'custom' && !applied) return;
@@ -321,8 +336,17 @@ export default function StaylioCostConsoleDashboard() {
         <span className="text-[0.72rem] font-semibold uppercase tracking-[0.14em] text-[#ABB5C0]">Cost Console</span>
       </nav>
       <main className="relative z-10 mx-auto max-w-[1600px] px-6 py-10 lg:px-10 lg:py-12">
+        <label className="mb-6 flex flex-wrap items-center gap-3 text-sm text-[#D8DEE5]">
+          Property status
+          <select value={propertyScope} onChange={e => setPropertyScope(e.target.value)}
+                  className="rounded-md border border-[#687583] bg-[#242C36] px-3 py-2 text-white">
+            <option value="active">Active properties</option>
+            <option value="all">All properties</option>
+            <option value="inactive">Inactive properties</option>
+          </select>
+        </label>
         <BuildHeadline costViews={costViews} error={costViewsError} />
-        <MonthlyPropertyCosts />
+        <MonthlyPropertyCosts scopeQuery={scopeQuery} />
         <div className="mb-10 grid gap-8 lg:grid-cols-[1.15fr_.85fr] lg:items-end">
           <div>
             <div className="mb-3 text-[0.72rem] font-medium uppercase tracking-[0.16em] text-[#40CCC1]">Staylio Cost Console</div>
@@ -374,7 +398,7 @@ export default function StaylioCostConsoleDashboard() {
               <Panel flush eyebrow="Properties" title="Cost by property">
                 <Table cols={['Property', 'Spend this period', 'Charges', 'Builds (all time)', 'Last activity', 'Account', 'Components']} rows={d.properties.properties ?? []} rowKey={p => p.property_id ?? 'none'} selectedKey={property}
                        onRow={p => p.property_id && setProperty(p.property_id)}
-                       render={p => [p.property_name, <span className="font-serif text-lg text-[#40CCC1]">{money(p.total_cost)}</span>, p.event_count, p.builds_all_time, et(p.last_activity), p.account_name, <ComponentList components={p.components} />]} />
+                       render={p => [<span>{p.property_name}<PropertyStatus status={p.reporting_status} /></span>, <span className="font-serif text-lg text-[#40CCC1]">{money(p.total_cost)}</span>, p.event_count, p.builds_all_time, et(p.last_activity), p.account_name, <ComponentList components={p.components} />]} />
               </Panel>
               <Panel eyebrow="Selected property" title={propertyDetail?.property_name ?? (property ? 'Loading…' : 'Click a property')} body={propertyDetail && !propertyDetail.error ? `${money(propertyDetail.total_cost)} · ${propertyDetail.builds.length} builds · ${propertyDetail.period}` : propertyDetail?.error}>
                 {propertyDetail && !propertyDetail.error && <VendorList vendors={propertyDetail.by_vendor} />}
@@ -383,7 +407,7 @@ export default function StaylioCostConsoleDashboard() {
             </section>
 
             <section className="mb-10 space-y-6">
-              <Panel flush eyebrow="Accounts" title="Account costs" body="Production recorded costs for every account. Spend and build counts follow the selected period; property counts include all owned properties.">
+              <Panel flush eyebrow="Accounts" title="Account costs" body="Recorded costs and build counts for the selected properties and period.">
                 {costViewsError ? <ErrorState message={costViewsError} /> : !costViews ? <LoadingState /> : (
                   <Table cols={['Account', 'Recorded cost', 'Properties', 'Builds', 'Components']} rows={costViews.accounts.accounts ?? []}
                          rowKey={a => a.account_id ?? 'unassigned'} selectedKey={account} onRow={a => a.account_id && setAccount(a.account_id)}
@@ -396,7 +420,7 @@ export default function StaylioCostConsoleDashboard() {
                     <div className="text-sm text-[#ABB5C0]">{money(accountDetail.total_cost)} recorded · {accountDetail.property_count} properties · {accountDetail.build_count} builds · {accountDetail.period}</div>
                     <ComponentList components={accountDetail.components} />
                     {accountDetail.properties.map(p => <div key={p.property_id ?? 'unassigned'} className="rounded-xl border border-[#303A44] p-5">
-                      <button className="mb-3 text-left font-serif text-xl text-[#40CCC1]" onClick={() => p.property_id && setProperty(p.property_id)}>{p.property_name} · {money(p.total_cost)}</button>
+                      <button className="mb-3 text-left font-serif text-xl text-[#40CCC1]" onClick={() => p.property_id && setProperty(p.property_id)}>{p.property_name}<PropertyStatus status={p.reporting_status} /> · {money(p.total_cost)}</button>
                       <div className="mb-4 text-sm text-[#ABB5C0]">{p.build_count} builds in this period</div>
                       <ComponentList components={p.components} />
                       <div className="mt-5 space-y-3">{p.builds.map(b => <BuildCosts key={b.run_id} b={b} />)}</div>
@@ -407,11 +431,11 @@ export default function StaylioCostConsoleDashboard() {
             </section>
 
             <section className="mb-10 space-y-6">
-              <Panel flush eyebrow="Property components" title="Property costs" body="Every Production property, including properties with no recorded spend. Click a property to see its builds, components and vendors.">
+              <Panel flush eyebrow="Property components" title="Property costs" body="Includes properties with no recorded spend. Click a property to see its builds, components and vendors.">
                 {costViewsError ? <ErrorState message={costViewsError} /> : !costViews ? <LoadingState /> : (
                   <Table cols={['Property', 'Account', 'Recorded cost', 'Builds', 'Components']} rows={costViews.properties.properties ?? []}
                          rowKey={p => p.property_id ?? 'unassigned'} selectedKey={property} onRow={p => p.property_id && setProperty(p.property_id)}
-                         render={p => [p.property_name, p.account_name, money(p.total_cost), p.build_count, <ComponentList components={p.components} />]} />
+                         render={p => [<span>{p.property_name}<PropertyStatus status={p.reporting_status} /></span>, p.account_name, money(p.total_cost), p.build_count, <ComponentList components={p.components} />]} />
                 )}
               </Panel>
               {property && <Panel eyebrow="Property builds" title={propertyDetail?.property_name ?? 'Loading property…'}>
