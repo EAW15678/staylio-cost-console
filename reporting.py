@@ -20,7 +20,7 @@ from __future__ import annotations
 import logging
 from contextlib import contextmanager
 from threading import BoundedSemaphore
-from typing import Any, Generator
+from typing import Any, Generator, Literal
 
 import psycopg
 from psycopg.rows import dict_row
@@ -35,14 +35,28 @@ TZ = "America/New_York"
 PERIODS = {"24h": "24 hours", "7d": "7 days", "30d": "30 days", "90d": "90 days"}
 PERIOD_CHOICES = "^(24h|7d|30d|90d|mtd|all)$"
 
+REPORTING_PROPERTIES = "cost_console.reporting_properties"
+MISC_SPEND = "Misc Spend"
+PropertyScope = Literal["active", "inactive", "all"]
+
+
+def reporting_inventory(scope: PropertyScope = "all") -> str:
+    predicates = {"all": "TRUE", "active": "reporting_status = 'active'", "inactive": "reporting_status = 'inactive'"}
+    return f"(SELECT * FROM {REPORTING_PROPERTIES} WHERE {predicates[scope]})"
+
 #: One row per vendor charge, with the vendor name normalised through
 #: cost_console.vendor_aliases (e.g. 'runwayml' -> 'runway').
-LEDGER = """(
-    SELECT c.id, COALESCE(a.canonical_vendor_id, lower(c.vendor)) AS vendor_id,
+LEDGER = f"""(
+    SELECT c.id, CASE WHEN p.id IS NULL THEN '{MISC_SPEND}'
+                     ELSE COALESCE(a.canonical_vendor_id, lower(c.vendor)) END AS vendor_id,
            c.service, c.units, c.unit_name, c.total_cost::numeric AS cost_usd,
-           c.created_at AS incurred_at, c.property_id, c.run_id
+           c.created_at AS incurred_at, p.id AS property_id, c.run_id
     FROM public.cost_events c
+    LEFT JOIN public.runs r ON r.run_id = c.run_id AND c.property_id IS NULL
+    LEFT JOIN public.properties p ON p.id = COALESCE(c.property_id, r.property_id)
+    LEFT JOIN {{inventory}} eligible ON eligible.id = p.id
     LEFT JOIN cost_console.vendor_aliases a ON lower(a.alias) = lower(c.vendor)
+    WHERE eligible.id IS NOT NULL {{misc_predicate}}
 )"""
 
 
@@ -90,18 +104,19 @@ def component_sql(alias="c"):
     return "CASE " + " ".join(clauses) + f" ELSE COALESCE({alias}.workflow_name, '(No workflow recorded)') END"
 
 
-COMPONENT_LEDGER = LEDGER.replace(
-    "c.service,", f"c.workflow_name, c.generation_reason, {component_sql()} AS component, c.service,", 1)
+def reporting_ledger(scope: PropertyScope = "all", components: bool = False) -> str:
+    ledger = LEDGER.format(inventory=reporting_inventory(scope),
+                           misc_predicate="" if scope == "inactive" else "OR p.id IS NULL")
+    if components:
+        return ledger.replace("c.service,", f"c.workflow_name, c.generation_reason, {component_sql()} AS component, c.service,", 1)
+    return ledger
 
 # Aggregate charges and runs separately before joining inventory: multiple builds
-# or components must never multiply a property's spend. Zero-spend inventory and
-# unassigned ledger rows remain visible. Existing charged-property view is retained.
+# or components must never multiply a property's spend. Eligible zero-spend
+# properties remain visible.
 PROPERTY_COSTS_SQL = """
     WITH inventory AS (
-        SELECT id AS property_id, name AS property_name, account_id FROM public.properties
-        UNION ALL
-        SELECT DISTINCT c.property_id, NULL::text, NULL::uuid FROM public.cost_events c
-        WHERE NOT EXISTS (SELECT 1 FROM public.properties p WHERE p.id = c.property_id)
+        SELECT id AS property_id, name AS property_name, account_id, reporting_status FROM {inventory} eligible
     ), charges AS (
         SELECT l.property_id, SUM(l.cost_usd) AS total_cost, COUNT(*) AS event_count,
                COUNT(DISTINCT l.vendor_id) AS vendor_count, MAX(l.incurred_at) AS last_activity
@@ -119,7 +134,7 @@ PROPERTY_COSTS_SQL = """
         WHERE r.workflow = 'onboard' AND r.run_purpose = 'build' AND {build_where}
         GROUP BY r.property_id
     )
-    SELECT i.property_id, i.property_name, i.account_id,
+    SELECT i.property_id, i.property_name, i.account_id, i.reporting_status,
            COALESCE(a.name, '(No account recorded)') AS account_name,
            COALESCE(c.total_cost, 0) AS total_cost, COALESCE(c.event_count, 0) AS event_count,
            COALESCE(c.vendor_count, 0) AS vendor_count, c.last_activity,
@@ -135,9 +150,7 @@ PROPERTY_COSTS_SQL = """
 ACCOUNT_COSTS_SQL = """
     WITH properties AS ({properties}), inventory AS (
         SELECT a.id AS account_id, a.name AS account_name FROM public.accounts a
-        UNION ALL
-        SELECT DISTINCT p.account_id, '(No account recorded)' FROM properties p
-        WHERE NOT EXISTS (SELECT 1 FROM public.accounts a WHERE a.id = p.account_id)
+        WHERE a.id IN (SELECT account_id FROM properties)
     ), totals AS (
         SELECT account_id, SUM(total_cost) AS total_cost,
                COUNT(property_id) AS property_count, SUM(build_count) AS build_count,
@@ -168,6 +181,7 @@ BUILD_COMPONENTS_SQL = """
     WITH b AS (
         SELECT r.run_id FROM public.runs r
         WHERE r.workflow = 'onboard' AND r.run_purpose = 'build' AND {where} {scope}
+          AND r.property_id IN (SELECT id FROM {inventory} eligible)
     ), steps AS (
         SELECT b.run_id AS build_id, b.run_id FROM b
         UNION ALL
@@ -175,7 +189,7 @@ BUILD_COMPONENTS_SQL = """
           ON s.parent_run_id = b.run_id AND s.run_purpose = 'skill_standalone'
     )
     SELECT st.build_id, l.component, COALESCE(SUM(l.cost_usd), 0) AS cost_usd, COUNT(*) AS events
-    FROM steps st JOIN {ledger} l ON l.run_id = st.run_id
+    FROM steps st JOIN {ledger} l ON l.run_id = st.run_id AND l.property_id IS NOT NULL
     GROUP BY st.build_id, l.component ORDER BY st.build_id, cost_usd DESC, l.component
 """
 
@@ -183,6 +197,7 @@ TYPICAL_COMPONENTS_SQL = """
     WITH b AS (
         SELECT r.run_id FROM public.runs r
         WHERE r.workflow = 'onboard' AND r.run_purpose = 'build' AND r.status = 'complete' AND {where}
+          AND r.property_id IN (SELECT id FROM {inventory} eligible)
     ), steps AS (
         SELECT b.run_id AS build_id, b.run_id FROM b
         UNION ALL
@@ -190,7 +205,7 @@ TYPICAL_COMPONENTS_SQL = """
           ON s.parent_run_id = b.run_id AND s.run_purpose = 'skill_standalone'
     ), costs AS (
         SELECT st.build_id, l.component, COALESCE(SUM(l.cost_usd), 0) AS cost_usd
-        FROM steps st JOIN {ledger} l ON l.run_id = st.run_id GROUP BY st.build_id, l.component
+        FROM steps st JOIN {ledger} l ON l.run_id = st.run_id AND l.property_id IS NOT NULL GROUP BY st.build_id, l.component
     ), names AS (SELECT DISTINCT component FROM costs), per_build AS (
         SELECT b.run_id, names.component, COALESCE(costs.cost_usd, 0) AS cost_usd
         FROM b CROSS JOIN names LEFT JOIN costs ON costs.build_id = b.run_id AND costs.component = names.component
@@ -202,7 +217,7 @@ TYPICAL_COMPONENTS_SQL = """
 """
 
 
-def property_costs_query(period="30d", start_date=None, end_date=None, account_id=None, property_id=None):
+def property_costs_query(period="30d", start_date=None, end_date=None, account_id=None, property_id=None, scope: PropertyScope = "all"):
     where, params = window("l.incurred_at", period, start_date, end_date)
     build_where, build_params = window("r.started_at", period, start_date, end_date)
     filters, scope_params = [], []
@@ -212,12 +227,12 @@ def property_costs_query(period="30d", start_date=None, end_date=None, account_i
     if property_id is not None:
         filters.append("i.property_id = %s::uuid")
         scope_params.append(property_id)
-    return PROPERTY_COSTS_SQL.format(ledger=COMPONENT_LEDGER, where=where, build_where=build_where,
+    return PROPERTY_COSTS_SQL.format(inventory=reporting_inventory(scope), ledger=reporting_ledger(scope, components=True), where=where, build_where=build_where,
                                     inventory_filter=" AND ".join(filters) or "TRUE"), params + params + build_params + scope_params
 
 
-def account_costs_query(period="30d", start_date=None, end_date=None, account_id=None):
-    sql, params = property_costs_query(period, start_date, end_date)
+def account_costs_query(period="30d", start_date=None, end_date=None, account_id=None, scope: PropertyScope = "all"):
+    sql, params = property_costs_query(period, start_date, end_date, scope=scope)
     return ACCOUNT_COSTS_SQL.format(properties=sql, account_filter="i.account_id = %s::uuid" if account_id else "TRUE"), params + ([account_id] if account_id else [])
 
 
@@ -264,7 +279,11 @@ def _num(v: Any, places: int = 4) -> float:
 
 
 class ReportingRepository:
-    def __init__(self, dsn: str) -> None:
+    def __init__(self, dsn: str, scope: PropertyScope = "all") -> None:
+        self.scope = scope
+        self.inventory = reporting_inventory(scope)
+        self.ledger = reporting_ledger(scope)
+        self.component_ledger = reporting_ledger(scope, components=True)
         self._dsn = dsn
 
     @contextmanager
@@ -284,11 +303,11 @@ class ReportingRepository:
         with self._cur() as cur:
             cur.execute(f"""
                 SELECT l.vendor_id, COALESCE(v.vendor_name, l.vendor_id) AS vendor_name,
-                       COALESCE(v.category, 'uncategorized') AS category,
+                       CASE WHEN l.property_id IS NULL THEN '{MISC_SPEND}' ELSE COALESCE(v.category, 'uncategorized') END AS category,
                        SUM(l.cost_usd) AS total_cost, COUNT(*) AS event_count
-                FROM {LEDGER} l LEFT JOIN cost_console.vendors v ON v.vendor_id = l.vendor_id
+                FROM {self.ledger} l LEFT JOIN cost_console.vendors v ON v.vendor_id = l.vendor_id
                 WHERE {where}
-                GROUP BY l.vendor_id, v.vendor_name, v.category
+                GROUP BY l.vendor_id, v.vendor_name, 3
                 ORDER BY total_cost DESC""", params)
             return [{**r, "total_cost": _num(r["total_cost"])} for r in cur.fetchall()]
 
@@ -296,9 +315,9 @@ class ReportingRepository:
         where, params = window("l.incurred_at", period, start_date, end_date)
         with self._cur() as cur:
             cur.execute(f"""
-                SELECT COALESCE(v.category, 'uncategorized') AS category, SUM(l.cost_usd) AS total_cost,
+                SELECT CASE WHEN l.property_id IS NULL THEN '{MISC_SPEND}' ELSE COALESCE(v.category, 'uncategorized') END AS category, SUM(l.cost_usd) AS total_cost,
                        COUNT(*) AS event_count, COUNT(DISTINCT l.vendor_id) AS vendor_count
-                FROM {LEDGER} l LEFT JOIN cost_console.vendors v ON v.vendor_id = l.vendor_id
+                FROM {self.ledger} l LEFT JOIN cost_console.vendors v ON v.vendor_id = l.vendor_id
                 WHERE {where}
                 GROUP BY 1 ORDER BY total_cost DESC""", params)
             return [{**r, "total_cost": _num(r["total_cost"])} for r in cur.fetchall()]
@@ -308,13 +327,13 @@ class ReportingRepository:
         where, params = window("l.incurred_at", period, start_date, end_date)
         with self._cur() as cur:
             cur.execute(f"""
-                SELECT root.run_purpose AS purpose, SUM(l.cost_usd) AS total_cost, COUNT(*) AS event_count,
+                SELECT CASE WHEN l.property_id IS NULL THEN '{MISC_SPEND}' ELSE root.run_purpose END AS purpose, SUM(l.cost_usd) AS total_cost, COUNT(*) AS event_count,
                        COUNT(DISTINCT l.property_id) AS property_count
-                FROM {LEDGER} l
+                FROM {self.ledger} l
                 LEFT JOIN public.runs r ON r.run_id = l.run_id
                 LEFT JOIN public.runs root ON root.run_id = COALESCE(r.parent_run_id, r.run_id)
                 WHERE {where}
-                GROUP BY root.run_purpose ORDER BY total_cost DESC""", params)
+                GROUP BY purpose ORDER BY total_cost DESC""", params)
             return [{"purpose": r["purpose"], "workflow_name": PURPOSE_LABELS.get(r["purpose"], r["purpose"]),
                      "total_cost": _num(r["total_cost"]), "event_count": r["event_count"],
                      "property_count": r["property_count"]} for r in cur.fetchall()]
@@ -325,7 +344,7 @@ class ReportingRepository:
             cur.execute(f"""
                 SELECT (l.incurred_at AT TIME ZONE '{TZ}')::date AS date, SUM(l.cost_usd) AS total_cost,
                        COUNT(*) AS event_count
-                FROM {LEDGER} l WHERE {where}
+                FROM {self.ledger} l WHERE {where}
                 GROUP BY 1 ORDER BY 1""", params)
             return [{"date": r["date"].isoformat(), "total_cost": _num(r["total_cost"]),
                      "event_count": r["event_count"]} for r in cur.fetchall()]
@@ -337,6 +356,7 @@ class ReportingRepository:
             SELECT r.run_id, r.property_id, r.status, r.started_at, r.completed_at
             FROM public.runs r
             WHERE r.workflow = 'onboard' AND r.run_purpose = 'build' AND {where} {prop}
+              AND r.property_id IN (SELECT id FROM {inventory} eligible)
             ORDER BY r.started_at DESC LIMIT %s
         ), steps AS (
             SELECT b.run_id AS build_id, b.run_id FROM b
@@ -345,7 +365,7 @@ class ReportingRepository:
         ), per_vendor AS (
             SELECT st.build_id, l.vendor_id, SUM(l.cost_usd) AS cost_usd, CASE WHEN COUNT(DISTINCT (l.service, l.unit_name)) = 1 THEN SUM(l.units) END AS units,
                    CASE WHEN COUNT(DISTINCT (l.service, l.unit_name)) = 1 THEN MAX(l.unit_name) END AS unit_name, COUNT(*) AS events
-            FROM steps st JOIN {ledger} l ON l.run_id = st.run_id
+            FROM steps st JOIN {ledger} l ON l.run_id = st.run_id AND l.property_id IS NOT NULL
             GROUP BY st.build_id, l.vendor_id
         )
         SELECT b.run_id, b.property_id, p.name AS property_name, b.status, b.started_at, b.completed_at,
@@ -372,7 +392,7 @@ class ReportingRepository:
             prop += " AND r.property_id IN (SELECT id FROM public.properties WHERE account_id = %s::uuid)"
             params.append(account_id)
         with self._cur() as cur:
-            cur.execute(self._BUILDS_SQL.format(where=where, prop=prop, ledger=LEDGER), params + [limit])
+            cur.execute(self._BUILDS_SQL.format(where=where, prop=prop, ledger=self.ledger, inventory=self.inventory), params + [limit])
             rows = cur.fetchall()
         components = self.build_components(period, start_date, end_date, build_ids=[str(r["run_id"]) for r in rows])
         return [{"run_id": str(r["run_id"]), "property_id": str(r["property_id"]) if r["property_id"] else None,
@@ -392,6 +412,7 @@ class ReportingRepository:
                     SELECT r.run_id FROM public.runs r
                     WHERE r.workflow = 'onboard' AND r.run_purpose = 'build' AND r.status = 'complete'
                       AND EXISTS (SELECT 1 FROM public.runs k WHERE k.parent_run_id = r.run_id AND k.run_purpose = 'skill_standalone') AND {where}
+                    AND r.property_id IN (SELECT id FROM {self.inventory} eligible)
                 ), steps AS (
                     SELECT b.run_id AS build_id, b.run_id FROM b
                     UNION ALL SELECT b.run_id, s.run_id FROM b JOIN public.runs s ON s.parent_run_id = b.run_id AND s.run_purpose = 'skill_standalone'
@@ -400,7 +421,7 @@ class ReportingRepository:
                            CASE WHEN COUNT(DISTINCT (l.service, l.unit_name)) = 1 THEN SUM(l.units) END AS u,
                            CASE WHEN COUNT(DISTINCT (l.service, l.unit_name)) = 1 THEN MAX(l.unit_name) END AS un,
                            CASE WHEN COUNT(DISTINCT (l.service, l.unit_name)) = 1 THEN MAX(l.service) END AS svc
-                    FROM steps st JOIN {LEDGER} l ON l.run_id = st.run_id GROUP BY 1, 2
+                    FROM steps st JOIN {self.ledger} l ON l.run_id = st.run_id AND l.property_id IS NOT NULL GROUP BY 1, 2
                 ), n AS (SELECT COUNT(*) AS builds FROM b)
                 SELECT per.vendor_id, COALESCE(v.vendor_name, per.vendor_id) AS vendor_name, n.builds,
                        COUNT(*) AS builds_using, SUM(per.c) / NULLIF(n.builds, 0) AS cost_per_build,
@@ -413,7 +434,8 @@ class ReportingRepository:
             if not rows:
                 cur.execute(f"""SELECT COUNT(*) AS n FROM public.runs r WHERE r.workflow = 'onboard'
                     AND r.run_purpose = 'build' AND r.status = 'complete'
-                    AND EXISTS (SELECT 1 FROM public.runs k WHERE k.parent_run_id = r.run_id AND k.run_purpose = 'skill_standalone') AND {where}""", params)
+                    AND EXISTS (SELECT 1 FROM public.runs k WHERE k.parent_run_id = r.run_id AND k.run_purpose = 'skill_standalone') AND {where}
+                    AND r.property_id IN (SELECT id FROM {self.inventory} eligible)""", params)
                 builds = cur.fetchone()["n"]
             vendors = [{"vendor_id": r["vendor_id"], "vendor_name": r["vendor_name"],
                         "builds_using": r["builds_using"], "cost_per_build": _num(r["cost_per_build"]),
@@ -427,13 +449,13 @@ class ReportingRepository:
         where, params = window("l.incurred_at", period, start_date, end_date)
         with self._cur() as cur:
             cur.execute(f"""
-                SELECT l.property_id, p.name AS property_name, SUM(l.cost_usd) AS total_cost, COUNT(*) AS event_count,
+                SELECT l.property_id, p.name AS property_name, p.reporting_status, SUM(l.cost_usd) AS total_cost, COUNT(*) AS event_count,
                        COUNT(DISTINCT l.vendor_id) AS vendor_count, MAX(l.incurred_at) AS last_activity,
                        (SELECT COUNT(*) FROM public.runs r WHERE r.property_id = l.property_id
                           AND r.workflow = 'onboard' AND r.run_purpose = 'build') AS builds_all_time
-                FROM {LEDGER} l LEFT JOIN public.properties p ON p.id = l.property_id
+                FROM {self.ledger} l JOIN {self.inventory} p ON p.id = l.property_id
                 WHERE {where}
-                GROUP BY l.property_id, p.name ORDER BY total_cost DESC""", params)
+                GROUP BY l.property_id, p.name, p.reporting_status ORDER BY total_cost DESC""", params)
             rows = cur.fetchall()
         details = {p["property_id"]: p for p in self.property_costs(period, start_date, end_date)}
         return [{"property_id": str(r["property_id"]) if r["property_id"] else None,
@@ -441,25 +463,28 @@ class ReportingRepository:
                      "total_cost": _num(r["total_cost"]), "event_count": r["event_count"],
                      "vendor_count": r["vendor_count"], "builds_all_time": r["builds_all_time"],
                      "last_activity": r["last_activity"].isoformat() if r["last_activity"] else None,
+                     "reporting_status": r["reporting_status"],
                      "account_name": details.get(str(r["property_id"]) if r["property_id"] else None, {}).get("account_name"),
                      "components": details.get(str(r["property_id"]) if r["property_id"] else None, {}).get("components", [])}
                     for r in rows]
 
-    def property_detail(self, property_id: str, period="all", start_date=None, end_date=None) -> dict:
+    def property_detail(self, property_id: str, period="all", start_date=None, end_date=None) -> dict | None:
         where, params = window("l.incurred_at", period, start_date, end_date)
         with self._cur() as cur:
-            cur.execute("SELECT name FROM public.properties WHERE id = %s", [property_id])
+            cur.execute(f"SELECT name, reporting_status FROM {self.inventory} eligible WHERE id = %s", [property_id])
             row = cur.fetchone()
+            if row is None:
+                return None
             cur.execute(f"""
                 SELECT l.vendor_id, COALESCE(v.vendor_name, l.vendor_id) AS vendor_name, SUM(l.cost_usd) AS total_cost,
                        COUNT(*) AS event_count
-                FROM {LEDGER} l LEFT JOIN cost_console.vendors v ON v.vendor_id = l.vendor_id
+                FROM {self.ledger} l LEFT JOIN cost_console.vendors v ON v.vendor_id = l.vendor_id
                 WHERE l.property_id = %s AND {where}
                 GROUP BY l.vendor_id, v.vendor_name ORDER BY total_cost DESC""", [property_id] + params)
             vendors = [{**r, "total_cost": _num(r["total_cost"])} for r in cur.fetchall()]
         details = self.property_costs(period, start_date, end_date, property_id=property_id)
         detail = details[0] if details else {}
-        return {"property_id": property_id, "property_name": row["name"] if row else None,
+        return {"property_id": property_id, "property_name": row["name"], "reporting_status": row["reporting_status"],
                 "account_id": detail.get("account_id"), "account_name": detail.get("account_name"),
                 "build_count": detail.get("build_count", 0), "components": detail.get("components", []),
                 "total_cost": _num(sum(v["total_cost"] for v in vendors)), "by_vendor": vendors,
@@ -468,13 +493,13 @@ class ReportingRepository:
     # --- account and component additions ----------------------------------
 
     def property_costs(self, period="30d", start_date=None, end_date=None, account_id=None, property_id=None):
-        sql, params = property_costs_query(period, start_date, end_date, account_id, property_id)
+        sql, params = property_costs_query(period, start_date, end_date, account_id, property_id, scope=self.scope)
         with self._cur() as cur:
             cur.execute(sql, params)
             return [_property_row(r) for r in cur.fetchall()]
 
     def accounts(self, period="30d", start_date=None, end_date=None, account_id=None):
-        sql, params = account_costs_query(period, start_date, end_date, account_id)
+        sql, params = account_costs_query(period, start_date, end_date, account_id, scope=self.scope)
         with self._cur() as cur:
             cur.execute(sql, params)
             return [{**r, "account_id": str(r["account_id"]) if r["account_id"] else None,
@@ -497,7 +522,8 @@ class ReportingRepository:
         where, params = window("r.started_at", period, start_date, end_date)
         scope = "AND r.run_id = ANY(%s::uuid[])" if build_ids is not None else ""
         with self._cur() as cur:
-            cur.execute(BUILD_COMPONENTS_SQL.format(where=where, scope=scope, ledger=COMPONENT_LEDGER),
+            cur.execute(BUILD_COMPONENTS_SQL.format(where=where, scope=scope, ledger=self.component_ledger,
+                                                   inventory=self.inventory),
                         params + ([build_ids] if build_ids is not None else []))
             result = {}
             for r in cur.fetchall():
@@ -508,18 +534,20 @@ class ReportingRepository:
     def typical_components(self, period="90d", start_date=None, end_date=None):
         where, params = window("r.started_at", period, start_date, end_date)
         with self._cur() as cur:
-            cur.execute(TYPICAL_COMPONENTS_SQL.format(where=where, ledger=COMPONENT_LEDGER), params)
+            cur.execute(TYPICAL_COMPONENTS_SQL.format(where=where, ledger=self.component_ledger,
+                                                     inventory=self.inventory), params)
             components = [{**r, "average_cost": _num(r["average_cost"]), "median_cost": _num(r["median_cost"])}
                           for r in cur.fetchall()]
             cur.execute(f"""SELECT COUNT(*) AS n FROM public.runs r WHERE r.workflow = 'onboard'
-                AND r.run_purpose = 'build' AND r.status = 'complete' AND {where}""", params)
+                AND r.run_purpose = 'build' AND r.status = 'complete' AND {where}
+                AND r.property_id IN (SELECT id FROM {self.inventory} eligible)""", params)
             count = cur.fetchone()["n"]
         return {"component_build_count": count, "components": components}
 
 
     def monthly_property_costs(self):
         with self._cur() as cur:
-            cur.execute(MONTHLY_PROPERTY_COSTS_SQL)
+            cur.execute(MONTHLY_PROPERTY_COSTS_SQL.format(inventory=self.inventory))
             return monthly_property_result(cur.fetchall())
 
     # --- summary ----------------------------------------------------------
@@ -530,7 +558,7 @@ class ReportingRepository:
                 SELECT l.vendor_id, COALESCE(v.vendor_name, l.vendor_id) AS vendor_name,
                        SUM(l.cost_usd) FILTER (WHERE l.incurred_at >= date_trunc('day', now() AT TIME ZONE '{TZ}') AT TIME ZONE '{TZ}') AS today,
                        SUM(l.cost_usd) AS mtd
-                FROM {LEDGER} l LEFT JOIN cost_console.vendors v ON v.vendor_id = l.vendor_id
+                FROM {self.ledger} l LEFT JOIN cost_console.vendors v ON v.vendor_id = l.vendor_id
                 WHERE l.incurred_at >= date_trunc('month', now() AT TIME ZONE '{TZ}') AT TIME ZONE '{TZ}'
                 GROUP BY l.vendor_id, v.vendor_name ORDER BY mtd DESC""")
             rows = cur.fetchall()
@@ -568,7 +596,8 @@ WITH RECURSIVE first_build AS (
     SELECT child.run_id, tree.root_workflow FROM public.runs child
     JOIN run_tree tree ON child.parent_run_id = tree.run_id
 ), charges AS (
-    SELECT c.property_id, c.created_at, COALESCE(c.total_cost, 0)::numeric AS cost,
+    SELECT COALESCE(c.property_id, r.property_id) AS property_id, c.created_at,
+           COALESCE(c.total_cost, 0)::numeric AS cost,
            CASE
              WHEN concat_ws(' ', c.vendor, c.workflow_name, r.workflow, tree.root_workflow)
                   ~* '(paid[_ -]?ads?|ad[_ -]?spend|google[_ -]?ads|meta[_ -]?ads|facebook[_ -]?ads|tiktok[_ -]?ads|microsoft[_ -]?ads|bing[_ -]?ads)' THEN 'paid_ads'
@@ -583,7 +612,7 @@ WITH RECURSIVE first_build AS (
     LEFT JOIN public.runs r ON r.run_id = c.run_id
     LEFT JOIN run_tree tree ON tree.run_id = r.run_id
 )
-SELECT p.id AS property_id, p.name AS property_name, a.name AS account_name,
+SELECT p.id AS property_id, p.name AS property_name, a.name AS account_name, p.reporting_status,
        f.first_build_at, m.month_number,
        f.first_build_at + (m.month_number - 1) * interval '720 hours' AS starts_at,
        f.first_build_at + m.month_number * interval '720 hours' AS ends_at,
@@ -591,7 +620,7 @@ SELECT p.id AS property_id, p.name AS property_name, a.name AS account_name,
        COALESCE(SUM(c.cost) FILTER (WHERE c.category = 'social_videos'), 0) AS social_videos,
        COALESCE(SUM(c.cost) FILTER (WHERE c.category = 'paid_ads'), 0) AS paid_ads,
        COALESCE(SUM(c.cost), 0) AS month_total
-FROM public.properties p
+FROM {inventory} p
 LEFT JOIN public.accounts a ON a.id = p.account_id
 LEFT JOIN first_build f ON f.property_id = p.id
 LEFT JOIN LATERAL generate_series(1,
@@ -601,7 +630,7 @@ LEFT JOIN charges c ON c.property_id = p.id
     AND c.created_at >= f.first_build_at + (m.month_number - 1) * interval '720 hours'
     AND c.created_at < f.first_build_at + m.month_number * interval '720 hours'
     AND c.created_at <= now()
-GROUP BY p.id, p.name, a.name, f.first_build_at, m.month_number
+GROUP BY p.id, p.name, a.name, p.reporting_status, f.first_build_at, m.month_number
 ORDER BY p.name, p.id, m.month_number
 """
 
@@ -613,6 +642,7 @@ def monthly_property_result(rows):
         prop = properties.setdefault(key, {
             "property_id": key, "property_name": row["property_name"],
             "account_name": row["account_name"],
+            "reporting_status": row.get("reporting_status"),
             "first_build_at": row["first_build_at"].isoformat() if row["first_build_at"] else None,
             "months": [],
         })

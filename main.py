@@ -347,16 +347,16 @@ def create_estimate(
 # and answered with a plain message, never connection details.
 
 import logging as _logging
-from reporting import PERIOD_CHOICES, ReportingRepository
+from reporting import PERIOD_CHOICES, PropertyScope, ReportingRepository
 
 _log = _logging.getLogger("cost_console.reporting")
 
 
-def get_reporting() -> ReportingRepository:
+def get_reporting(property_scope: PropertyScope = Query("all")) -> ReportingRepository:
     dsn = os.environ.get("COST_CONSOLE_DSN")
     if not dsn:
         raise HTTPException(status_code=503, detail="Cost data unavailable: database not configured.")
-    return ReportingRepository(dsn)
+    return ReportingRepository(dsn, scope=property_scope)
 
 
 Reporting = Annotated[ReportingRepository, Depends(get_reporting)]
@@ -464,6 +464,8 @@ def get_property_costs(property_id: str, auth: Auth, rep: Reporting,
         raise HTTPException(status_code=400, detail="property_id must be a UUID")
     sd, ed = _resolve_dates(start_date, end_date)
     data = _report("property", lambda: rep.property_detail(property_id, period, sd, ed))
+    if data is None:
+        raise HTTPException(status_code=404, detail="Property not found")
     return {"period": _label(period, sd, ed), **data}
 
 

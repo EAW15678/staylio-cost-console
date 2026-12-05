@@ -48,6 +48,7 @@ class Cursor:
 
 class Repository(reporting.ReportingRepository):
     def __init__(self, results):
+        super().__init__('unused')
         self.cursor = Cursor(results)
     @contextmanager
     def _cur(self):
@@ -68,7 +69,7 @@ def property_row(total='12.3456', components=None):
 
 def test_property_totals_preserve_zero_spend_inventory_and_component_amounts():
     paid = property_row()
-    empty = {**property_row('0', []), 'property_id': None, 'property_name': None, 'account_id': None,
+    empty = {**property_row('0', []), 'property_name': 'Zero-spend house',
              'last_activity': None, 'event_count': 0, 'vendor_count': 0, 'build_count': 0}
     repo = Repository([[paid, empty]])
     result = repo.property_costs('all')
@@ -76,10 +77,10 @@ def test_property_totals_preserve_zero_spend_inventory_and_component_amounts():
     assert result[0]['components'][0]['cost_usd'] == result[0]['total_cost']
     assert result[0]['build_count'] == 2 and result[0]['account_name'] == 'Owner'
     assert result[1]['total_cost'] == 0 and result[1]['components'] == []
-    assert result[1]['property_id'] is None and result[1]['property_name'] == 'No property recorded'
+    assert result[1]['property_name'] == 'Zero-spend house'
     sql, params = repo.cursor.queries[0]
     assert params == []
-    assert 'NOT EXISTS (SELECT 1 FROM public.properties' in sql
+    assert 'FROM cost_console.reporting_properties WHERE TRUE' in sql
     assert 'LEFT JOIN charges' in sql and 'IS NOT DISTINCT FROM' in sql
     # Charge/component aggregates finish before joining builds; no cost x build fanout.
     assert 'FROM' in sql and 'GROUP BY l.property_id' in sql
@@ -102,7 +103,7 @@ def test_account_totals_are_not_multiplied_by_components_or_builds():
     assert 'SELECT account_id, SUM(total_cost) AS total_cost' in sql
     assert 'COUNT(property_id) AS property_count, SUM(build_count)' in sql
     assert 'LEFT JOIN totals' in sql and 'LEFT JOIN components' in sql
-    assert 'SELECT a.id AS account_id, a.name AS account_name FROM public.accounts' in sql
+    assert 'WHERE a.id IN (SELECT account_id FROM properties)' in sql
 
 
 def test_filters_are_bound_for_both_cost_and_build_windows():
@@ -110,7 +111,7 @@ def test_filters_are_bound_for_both_cost_and_build_windows():
     assert params == ['2026-10-01', '2026-10-13'] * 3 + [ACCOUNT, PROPERTY]
     assert sql.count('%s') == len(params)
     assert ACCOUNT not in sql and PROPERTY not in sql
-    assert sql.count('America/New_York') == 6
+    assert sql.count("AT TIME ZONE 'America/New_York'") == 6
     sql, params = reporting.account_costs_query('7d', account_id=ACCOUNT)
     assert params == ['7 days'] * 3 + [ACCOUNT]
     assert sql.count('%s') == len(params)
@@ -172,6 +173,8 @@ class FakeViews:
         return [dict(account_id=ACCOUNT, account_name='Owner', total_cost=7, property_count=2, build_count=3, components=[])]
     def account_detail(self, account_id, *args):
         return {**self.accounts()[0], 'properties': [dict(property_id=PROPERTY, builds=[], components=[])]} if account_id == ACCOUNT else None
+    def property_detail(self, *args):
+        return None
     def property_costs(self, *args):
         return [dict(property_id=PROPERTY, account_name='Owner', total_cost=7, build_count=3, components=[])]
 
@@ -182,6 +185,7 @@ def test_account_and_property_endpoints_totals_and_validation(monkeypatch):
     assert c.get('/metrics/property-costs?period=all').json()['properties'][0]['account_name'] == 'Owner'
     assert c.get(f'/metrics/account/{ACCOUNT}?period=mtd').json()['properties'][0]['builds'] == []
     assert c.get('/metrics/account/bad').status_code == 400
+    assert c.get(f'/metrics/property/{PROPERTY}').status_code == 404
     assert c.get('/metrics/account/00000000-0000-0000-0000-000000000099').status_code == 404
     assert c.get('/metrics/accounts?start_date=2026-10-01').status_code == 400
     assert c.get('/metrics/property-costs?period=invalid').status_code == 422
@@ -202,7 +206,7 @@ def test_every_previous_endpoint_and_view_is_retained():
     assert 'function VendorList' in ui and 'function SpendChart' in ui
 
 
-@pytest.mark.parametrize('name', ['accounts', 'properties', 'builds', 'components', 'typical'])
+@pytest.mark.parametrize('name', ['accounts', 'properties', 'all_properties', 'inactive_properties', 'active_ledger', 'inactive_ledger', 'builds', 'components', 'typical'])
 def test_sql_regression_fixtures_use_values_and_selects_only(name):
     from tests.sql_fixtures import queries
     import re
@@ -212,3 +216,22 @@ def test_sql_regression_fixtures_use_values_and_selects_only(name):
     assert not re.search(r'\b(INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|TRUNCATE|COPY|CALL)\b', statements, re.I)
     assert 'public.' not in sql and 'cost_console.' not in sql
     assert 'fixture_cost_events' in sql
+
+
+def test_reporting_scope_validation():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    app = FastAPI()
+
+    @app.get('/scope')
+    def report_scope(repo: main.Reporting):
+        return {"scope": repo.scope}
+
+    import os
+    from unittest.mock import patch
+    with patch.dict(os.environ, {"COST_CONSOLE_DSN": "unused"}):
+        scope_client = TestClient(app)
+        assert scope_client.get('/scope').json() == {"scope": "all"}
+        assert scope_client.get('/scope?property_scope=inactive').json() == {"scope": "inactive"}
+        assert scope_client.get('/scope?property_scope=unknown').status_code == 422
