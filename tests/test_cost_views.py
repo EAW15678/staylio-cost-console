@@ -50,9 +50,16 @@ class Repository(reporting.ReportingRepository):
     def __init__(self, results):
         super().__init__('unused')
         self.cursor = Cursor(results)
+        self.connection_open = False
+
     @contextmanager
     def _cur(self):
-        yield self.cursor
+        assert not self.connection_open, "reporting must release its connection before requesting another"
+        self.connection_open = True
+        try:
+            yield self.cursor
+        finally:
+            self.connection_open = False
 
 
 ACCOUNT = '00000000-0000-0000-0000-000000000001'
