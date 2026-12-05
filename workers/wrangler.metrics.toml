@@ -6,8 +6,12 @@ preview_urls = false
 keep_vars = true
 
 [vars]
-STAFF_HOST = "console.staylio.ai"
+STAFF_HOSTS = "console.staylio.ai,console.upliftstays.com"
 
 [[routes]]
 pattern = "console.staylio.ai/metrics/*"
 zone_name = "staylio.ai"
+
+[[routes]]
+pattern = "console.upliftstays.com/metrics/*"
+zone_name = "upliftstays.com"

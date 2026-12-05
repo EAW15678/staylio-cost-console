@@ -7,5 +7,9 @@ preview_urls = false
 pattern = "console.staylio.ai/*"
 zone_name = "staylio.ai"
 
+[[routes]]
+pattern = "console.upliftstays.com/*"
+zone_name = "upliftstays.com"
+
 [assets]
 directory = "./dist"
