@@ -18,7 +18,8 @@ function error(status, detail) {
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
-    if (!env.STAFF_HOST || url.protocol !== 'https:' || url.host !== env.STAFF_HOST) {
+    const staffHosts = (env.STAFF_HOSTS ?? env.STAFF_HOST ?? '').split(',').map(host => host.trim());
+    if (url.protocol !== 'https:' || !staffHosts.includes(url.host)) {
       return error(404, 'Not found.');
     }
     if (!env.STAFF_ACCESS_AUD || ctx.access?.aud !== env.STAFF_ACCESS_AUD) {
