@@ -457,7 +457,7 @@ export default function StaylioCostConsoleDashboard() {
             </section>
           </>
         )}
-        <footer className="mt-14 border-t border-[#303A44] pt-6 text-[0.78rem] text-[#ABB5C0]">Source: pipeline cost ledger (public.cost_events), read-only · Eastern time</footer>
+        <footer className="mt-14 border-t border-[#303A44] pt-6 text-[0.78rem] text-[#ABB5C0]">Source: pipeline cost ledger (public.cost_events), read-only · Eastern time<br />© {new Date().getUTCFullYear()} Staylio LLC dba UpliftStays</footer>
       </main>
     </div>
   );
