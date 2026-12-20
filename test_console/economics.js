@@ -27,15 +27,81 @@ window.financeConsole=function(root,d){
  return b.lines.map(x=>({...x,vendor:b.vendor,day:b.paid,usd:x.cents/100,
  netClass:x.class==='credit'&&classes.size===1?[...classes][0]:x.class}));
  });
+ // The spending window describes campaign activity, never plan coverage.
+ // An effective-dated replacement supersedes even an expired predecessor.
+ const terms=d.terms||[];
+ const categories=['platform','production','delivery','marketing'];
+ const labelFor={platform:'Shared platform',production:'Production plans',delivery:'Social delivery',marketing:'Marketing tools'};
+ const rateOf=(t,amount)=>+amount/t.duration*(t.unit==='days'?365/12:1);
+ const asOf=day=>{
+  const active=new Map();
+  for(const t of terms){
+   const key=JSON.stringify([t.vendor,t.component]);
+   if(t.starts<=day&&(!active.has(key)||active.get(key).starts<t.starts))active.set(key,t);
+  }
+  return [...active.values()].filter(t=>!t.stop_before||day<t.stop_before)
+    .map(t=>({...t,usd:rateOf(t,t.amount),allowance:rateOf(t,t.usable)}));
+ };
+ const schedule=asOf(end);
+ const groupCost=(items,c)=>add(items.filter(t=>t.category===c));
+ const cents=x=>Math.round((x+1e-9)*100)/100;
+ const scheduleCache=new Map();
+ function monthTerms(i){
+  if(scheduleCache.has(i))return scheduleCache.get(i);
+  const first=j=>new Date(Date.UTC(+end.slice(0,4),+end.slice(5,7)-1+j,1)).toISOString().slice(0,10);
+  const a=first(i),b=first(i+1),span=Date.parse(b)-Date.parse(a);
+  const cuts=[...new Set([a,b,...terms.flatMap(t=>[t.starts,t.stop_before]).filter(s=>s>a&&s<b)])].sort();
+  const lines=cuts.slice(0,-1).flatMap((day,k)=>{
+   const share=(Date.parse(cuts[k+1])-Date.parse(day))/span;
+   return asOf(day).map(t=>({...t,usd:t.usd*share,allowance:t.allowance*share}));
+  });
+  const m={month:a.slice(0,7),lines,...Object.fromEntries(categories.map(c=>[c,groupCost(lines,c)]))};
+  scheduleCache.set(i,m);
+  return m;
+ }
+ const upcoming=terms.filter(t=>t.starts>end).sort((a,b)=>a.starts.localeCompare(b.starts));
+ const stale=schedule.filter(t=>t.review_on<=end);
+ const termLabel=t=>money(t.amount)+' / '+(t.duration===1?'month':t.duration+' '+t.unit);
+ const currentRate=c=>groupCost(schedule,c);
+ const termWarning=()=>!schedule.length?note('No operating schedule is available. Forecast totals are incomplete.','amber'):
+  note('Monthly equivalents as of '+end+'. Day-based plans use 365 days ÷ 12. Rates continue at the last reviewed price until a change or cancellation is recorded. Estimates include compute, staff seats and delivery. ChatGPT Business seats are unpriced.','compact')+
+  (unscheduled.length?note('Payments need plan review · '+unscheduled.join(', ')+'. No recurring rate was assumed.','amber'):'')+
+  (stale.length?note('Renewal needs review · '+[...new Set(stale.map(t=>nameOf(t.vendor)))].join(', ')+'. Last rates carried forward for planning.','amber'):'');
+ function termSummary(){
+  if(!schedule.length)return termWarning();
+  return head('Monthly operating costs',go('Explore forecast →',7))+
+    tiles([['Current monthly plans',money(add(schedule)),'Before media and usage above plan'],['Shared platform',money(currentRate('platform')),'Includes prepaid terms and estimates'],['Production + delivery',money(currentRate('production')+currentRate('delivery')),'Plan minimums and delivery estimate'],['Corporate tools',money(currentRate('marketing')),'Active pricing before renewals']])+termWarning();
+ }
+ function termReport(){
+  return termSummary()+
+   grid('Plan breakdown · independent of payment filters','Provider|Component|Category|Term price|Monthly|Review by|Basis',schedule.map(t=>[nameOf(t.vendor),t.component,labelFor[t.category],termLabel(t),money(t.usd),t.review_on,(t.estimated?'Estimate · ':'')+t.evidence]))+
+   grid('Scheduled changes · forecast only','Effective|Provider|Component|Next price|Monthly equivalent',upcoming.map(t=>[t.starts,nameOf(t.vendor),t.component,termLabel(t),money(rateOf(t,t.amount))]))+
+   grid('Next 12 months · plan budget','Month|Platform|Production plans|Delivery|Marketing tools|Monthly total',Array.from({length:12},(_,k)=>{const m=monthTerms(k+1);return [m.month,...categories.map(c=>money(m[c])),money(add(m.lines))]}))+
+   note('Cash below follows payment dates. One-time credit purchases stay out of recurring plans. The forecast offsets included production usage by provider. Rounding individual rows can change the displayed sum by a cent.');
+ }
  // Only exact marketing vendor codes are used for company purchases.
  // Keep ad delivery, settlement receipts and purchased credits independent.
- const marketing=(d.marketing||[]).filter(x=>!['meta','google_ads'].includes(x.vendor));
+ const marketing=(d.marketing||[]).map(x=>({...x})).filter(x=>!['meta','google_ads'].includes(x.vendor));
  for(const [vendor,label] of [['zeely','Zeely'],['invideo','InVideo.ai'],['soro','Soro']]){
   if(!marketing.some(x=>x.vendor===vendor||x.label.toLowerCase().replace(/[^a-z]/g,'').startsWith(vendor)))
    marketing.push({vendor,label,kind:'Review',monthly:null,note:'No plan amount confirmed for this snapshot.'});
  }
  const toolCodes=new Set(marketing.map(x=>x.vendor));
+ for(const t of marketing){
+  if(terms.some(r=>r.vendor===t.vendor&&r.category==='marketing')&&!schedule.some(r=>r.vendor===t.vendor)){
+   t.monthly=0;t.note='No active term on the reporting date.';
+  }
+ }
+ const unscheduled=[...new Set(billLines.filter(l=>l.day<=end&&l.day>=shift(end,-45)&&
+  (['production_plan','platform'].includes(l.netClass)||toolCodes.has(l.vendor)&&l.class==='acquisition')&&
+  !terms.some(t=>t.vendor===l.vendor)).map(l=>nameOf(l.vendor)))];
  const toolBills=d.bills.filter(x=>toolCodes.has(x.vendor)&&!x.lines.some(y=>y.class==='property_ad')).map(b=>({...b,day:b.paid}));
+ for(const [vendor,lines] of by(schedule.filter(t=>t.category==='marketing'),t=>t.vendor)){
+  let item=marketing.find(t=>t.vendor===vendor);
+  if(!item){item={vendor,label:nameOf(vendor),kind:'Subscription'};marketing.push(item)}
+  item.monthly=add(lines);
+  item.note=lines.map(t=>t.component+' · '+termLabel(t)+' · '+t.evidence).join(' ');
+ }
  const monthlyTools=known(marketing,'monthly');
  const pendingTools=marketing.filter(x=>x.monthly==null&&!/^credits?$/i.test(x.kind));
  const shared=x=>!toolCodes.has(x.vendor)&&x.netClass==='platform';
@@ -81,7 +147,7 @@ window.financeConsole=function(root,d){
  const toolMoney=()=>known(range(toolBills),'amount');
  const mediaCash=()=>range(billLines).filter(x=>['meta','google_ads'].includes(x.vendor)&&x.class==='acquisition');
  const companyPaid=()=>known([...mediaCash(),...range(toolBills).map(x=>({usd:x.amount}))]);
- const toolGaps=()=>pendingTools.length?'Unconfirmed recurring amounts · '+pendingTools.map(x=>x.label).join(', ')+'.':'Only confirmed recurring amounts are included.';
+ const toolGaps=()=>pendingTools.length?'Unconfirmed recurring amounts · '+pendingTools.map(x=>x.label).join(', ')+'.':'Promotional terms use their current monthly equivalent.';
  const mediaLabel=()=>mtd()?'Media · '+campaignWindow:'Media unavailable for this window';
  function media(p){
  const a=propertyRows(currentAds,p), daily=range(propertyRows(d.ads,p));
@@ -104,6 +170,7 @@ window.financeConsole=function(root,d){
  h+=head('Where the money went',go('View cost report →',8));
  h+=tiles([['Property production',money(cost),usdDelta(cost,direct(old)),1],['Property ads',money(mediaCost),periodText(),4],['Corporate ads',money(spent),property!==ALL?'Company only':mediaLabel(),4],['Shared payments',money(property===ALL?known(range(billLines).filter(shared)):null),'Selected company receipts',5]]);
  if(property===ALL){
+ h+=termSummary();
  h+=head('Corporate marketing',go('Review subscriptions and credits →',11));
  h+=tiles([['Tool payments',money(toolMoney()),'Selected dates · net of credits',11],['Recurring tools',money(monthlyTools),'Monthly rate reviewed '+toolsDate,11],['Planning subtotal',money(referenceTotal),'Media snapshot + monthly tools',11],['Marketing paid',money(companyPaid()),'Company ad receipts + tools',11]]);
  h+=note('Planning uses company media from '+campaignWindow+' and active monthly rates. Payments are shown separately.','compact');
@@ -218,7 +285,7 @@ window.financeConsole=function(root,d){
  ['Known planning subtotal','Media plus one month of known plans',money(referenceTotal)]])+
  note('This estimate uses the partial campaign window as a starting budget. No extrapolation, tool payments, top-ups or unconfirmed charges are added. Change the two budgets independently in Forecasting.')+
  head('Acquisition planning',go('Edit advertising and tools →',7))+
- grid('Current scenario · per month','Media|Marketing tools|Extra acquisition|Acquisition per launch|Company contribution',[[money(plan.marketing),money(plan.tools),money(plan.new*plan.cac),money(model(plan).effective),money(model(plan).net)]]);
+ grid('Forecast · '+firstMonth.month,'Media|Marketing tools|Extra acquisition|Acquisition per launch|Company contribution',[[money(plan.marketing),money(plan.tools),money(plan.new*plan.cac),money(model(plan).effective),money(model(plan).net)]]);
  }
  function advertising(){
  const corpMode=adView==='Corporate marketing';
@@ -256,7 +323,7 @@ window.financeConsole=function(root,d){
  function ownedNetwork(n){return corp.filter(x=>x.network===n)}
  function platform(){
  const l=range(billLines).filter(x=>!toolCodes.has(x.vendor)),z=fees();
- return tiles([['Shared payments',money(known(l.filter(shared))),'Net of linked plan credits'],['Production plans',money(known(l.filter(x=>x.netClass==='production_plan'))),'After plan discounts and credits'],['Credit funding',money(known(l.filter(x=>x.class==='prepaid'))),'Separate from usage'],['Payment fees',money(known(z,'fee')),'Stripe · includes test fees']])+
+ return termReport()+head('Cash paid · '+from+' to '+to)+tiles([['Shared payments',money(known(l.filter(shared))),'Net of linked plan credits'],['Production plans',money(known(l.filter(x=>x.netClass==='production_plan'))),'After plan discounts and credits'],['Credit funding',money(known(l.filter(x=>x.class==='prepaid'))),'Separate from usage'],['Payment fees',money(known(z,'fee')),'Stripe · includes test fees']])+
  head('Shared platform costs',go('Corporate tools and credits →',11))+grid('Company purchases · selected payments','Provider|Product|Treatment|Paid|Amount',l.filter(x=>!['acquisition','property_ad'].includes(x.class)).map(x=>[nameOf(x.vendor),x.product,x.class.replaceAll('_',' '),x.day,money(x.usd)]))+
  grid('Service periods · all documented dates','Provider|Reference|Start|End|Net line|Direct|Shared|Unused|Unassigned',d.cycles.filter(x=>!toolCodes.has(x.vendor)).sort((a,b)=>b.start_day.localeCompare(a.start_day)).map(x=>[nameOf(x.vendor),x.ref,x.start_day,x.end_day,money(x.net),money(x.direct),money(x.shared),money(x.unused),money(x.net-x.direct-x.shared-x.unused)]))+
  note('Cash paid for subscriptions and top-ups is shown separately. A plan and usage covered by that plan cannot both be charged to properties. Hosting tiers and unverified capacity are in Reconciliation.');
@@ -292,19 +359,46 @@ window.financeConsole=function(root,d){
  }
  const copyUnit=add(all.filter(x=>x.w==='social_publication_copy'))/add(all.filter(x=>x.w==='social_publication_copy'),'n');
  const burdened=add(all.filter(x=>x.w==='social_video'))/complete.length;
- const monthlyPlatform=add(billLines.filter(x=>shared(x)&&x.day>=info.spendStart&&x.day<=info.spendEnd));
+ 
+ const firstMonth=monthTerms(1);
+ // Apply only the unused part of a plan. Estimate provider shares from the
+ // same observed cohort as the editable blended launch and Reel costs.
+ const usageShares=by(terms.filter(t=>t.category==='production'),t=>t.vendor).map(([vendor])=>{
+  const builds=cohort.flatMap(x=>x.rows).filter(x=>x.vendor===vendor);
+  const reels=all.filter(x=>x.w==='social_video'&&x.vendor===vendor);
+  return {vendor,launch:div(add(builds),cohort.length)||0,reel:div(add(reels),complete.length)||0};
+ });
+ function planCosts(p,i,n,newCount){
+  const m=monthTerms(i);
+  const platform=p.fixed===defaults.fixed?m.platform:p.fixed;
+  const tools=p.tools===defaults.tools?m.marketing:p.tools;
+  const delivery=p.delivery===defaults.delivery?m.delivery:p.delivery;
+  const rate=1+p.ai/100,save=Math.min(p.motion,p.unit)*p.reuse/100;
+  const buildScale=div(p.launch,latestLaunch)||0,reelScale=div(p.unit,burdened)||0;
+  const grossReel=usageShares.find(x=>x.vendor==='fal')?.reel*reelScale||0;
+  const commonScale=grossReel<save?(div(p.unit-save,p.unit-grossReel)||0):1;
+  const costs=by(m.lines.filter(t=>t.category==='production'),t=>t.vendor).map(([vendor,lines])=>{
+   const s=usageShares.find(x=>x.vendor===vendor);
+   const reel=s?(vendor==='fal'?Math.max(0,grossReel-save):s.reel*reelScale*commonScale):0;
+   const usage=rate*((s?.launch||0)*buildScale*newCount+reel*p.reels*n);
+   const included=add(lines,'allowance'),covered=Math.min(included,usage);
+   return {vendor,usage,covered,usd:Math.max(0,add(lines)-covered),minimum:add(lines)};
+  });
+  return {month:m.month,platform,tools,delivery,costs,capacity:add(costs)};
+ }
+
  const fieldGroups=[
  ['Scale & pricing', [['base','Existing properties',100],['new','New launches / month',5],['churn','Monthly churn %',2],['price','Monthly price $',279],['mix','PMC share %',0],['discount','PMC discount %',15],['owner','Owner discount %',0],['months','Forecast months',12]]],
- ['Content & launch costs', [['launch','Launch per property $',latestLaunch],['reels','Reels / month',8],['unit','Reel incl. repairs $',burdened],['reuse','Additional footage reuse %',0],['motion','Avoidable motion / Reel $',Math.min(reelAvg,add(all.filter(x=>x.w==='social_video'&&x.vendor==='fal'))/complete.length)],['photos','Photo posts / month',8],['photo','Production / photo post $',0],['copy','Copy / post $',copyUnit],['service','Delivery & repairs / property $',0],['ai','Change in production rates %',0]]],
- ['Advertising & payments',[['first','Month 1 media $',100],['second','Month 2 media $',50],['ads','Ongoing media / property $',0],['fund','Company-funded share %',100],['marketing','Corporate ads / month $',knownMedia??0],['tools','Marketing tools / month $',monthlyTools==null?0:+monthlyTools.toFixed(2)],['fee','Effective processing %',0],['cac','Extra acquisition / new property $',0]]],
- ['Platform & operating expenses',[['fixed','Fixed expenses / month $',monthlyPlatform],['variable','Variable overhead / property $',0],['threshold','Capacity increment in properties',100],['step','Cost per extra tier $',0],['staff','Other overhead / month $',0],['goal','Target contribution / month $',100000]]]
+ ['Content & launch costs', [['launch','Launch per property $',latestLaunch],['reels','Reels / month',8],['unit','Reel incl. repairs $',burdened],['reuse','Additional footage reuse %',0],['motion','Avoidable motion / Reel $',Math.min(reelAvg,add(all.filter(x=>x.w==='social_video'&&x.vendor==='fal'))/complete.length)],['photos','Photo posts / month',8],['photo','Production / photo post $',0],['copy','Copy / post $',copyUnit],['service','Extra delivery & repairs / property $',0],['ai','Change in production rates %',0]]],
+ ['Advertising & payments',[['first','Month 1 media $',100],['second','Month 2 media $',50],['ads','Ongoing media / property $',0],['fund','Company-funded share %',100],['marketing','Corporate ads / month $',knownMedia??0],['tools','Marketing tools / month $',cents(firstMonth.marketing)],['fee','Effective processing %',0],['cac','Extra acquisition / new property $',0]]],
+ ['Platform & operating expenses',[['fixed','Platform / month $',cents(firstMonth.platform)],['delivery','Current social delivery / month $',cents(firstMonth.delivery)],['variable','Variable overhead / property $',0],['threshold','Capacity increment in properties',100],['step','Cost per extra tier $',0],['staff','Other overhead / month $',0],['goal','Target contribution / month $',100000]]]
  ];
  const fields=fieldGroups.flatMap(g=>g[1]),whole=['base','new','months','threshold','reels','photos'];
  const defaults=Object.fromEntries(fields.map(([key,,v])=>[key,+v.toFixed(6)]));
  const presets={Expected:defaults,Conservative:{...defaults,churn:5,ai:20,new:3,owner:10},Optimistic:{...defaults,churn:1,ai:-10,new:10,reuse:25}};
  const bounds=k=>[k==='ai'?-100:['months','threshold'].includes(k)?1:0,k==='months'?60:['churn','discount','mix','owner','reuse','fund','fee'].includes(k)?100:k==='ai'?500:1000000];
  let plan={...defaults};
- const storage='uplift-cost-scenarios-v3';
+ const storage='uplift-cost-scenarios-v4';
  const valid=p=>p&&fields.every(([k])=>Number.isFinite(p[k])&&p[k]>=bounds(k)[0]&&p[k]<=bounds(k)[1]&&(!whole.includes(k)||Number.isInteger(p[k])));
  try{saved=JSON.parse(localStorage.getItem(storage)||'[]').filter(x=>typeof x.name==='string'&&valid(x.plan)).slice(0,12)}catch{saved=[]}
  function model(p){
@@ -313,7 +407,11 @@ window.financeConsole=function(root,d){
  const reel=Math.max(0,p.unit-Math.min(p.motion,p.unit)*p.reuse/100)*rate;
  const content=p.reels*reel+(p.photos*p.photo+(p.photos+p.reels)*p.copy)*rate+p.service;
  const existing=billed*(1-p.fee/100)-content-p.ads*fp-p.variable;
- const fixed=n=>p.marketing+p.tools+p.fixed+p.staff+p.step*Math.max(0,Math.ceil(n/p.threshold)-1);
+ const overheadAt=n=>p.staff+p.step*Math.max(0,Math.ceil(n/p.threshold)-1)+n*p.variable;
+ const matureNet=n=>{
+  const c=planCosts(p,1,n,0);
+  return n*existing-p.marketing-c.tools-c.platform-c.delivery-c.capacity-p.staff-p.step*Math.max(0,Math.ceil(n/p.threshold)-1);
+ };
  const months=[];let total=0,n=p.base,prevNew=0;
  for(let i=1;i<=p.months;i++){
  const lost=i===1?0:n*churn;
@@ -321,22 +419,34 @@ window.financeConsole=function(root,d){
  const young=prevNew*retain,established=Math.max(0,n-p.new-young);
  const ads=(p.new*p.first+young*p.second+established*p.ads)*fp;
  const gross=n*billed,servicing=n*content,build=p.new*p.launch*rate,pay=gross*p.fee/100;
- const direct=servicing+build+ads+pay,over=fixed(n)-p.marketing-p.tools+n*p.variable,marketing=p.marketing+p.new*p.cac,tools=p.tools;
- const contribution=gross-direct,net=contribution-over-marketing-tools;
- total+=net;months.push({i,n,lost,gross,servicing,build,ads,pay,over,marketing,tools,contribution,net,total});
+ const schedules=planCosts(p,i,n,p.new);
+ const direct=servicing+build+ads+pay,over=schedules.platform+overheadAt(n),marketing=p.marketing+p.new*p.cac,tools=schedules.tools;
+ const contribution=gross-direct,net=contribution-over-marketing-tools-schedules.capacity-schedules.delivery;
+ total+=net;months.push({...schedules,i,n,lost,gross,servicing,build,ads,pay,over,marketing,tools,contribution,net,total});
  prevNew=p.new;
  }
  function threshold(goal){
- const need=fixed(0)+goal;
+ // Mature net increases within each tier. Its gain between tier ends
+ // falls as allowances saturate. Search tiers first, then properties.
+ const width=p.threshold;
  if(existing<=0)return null;
- const first=Math.max(1,Math.ceil(need/existing));
- if(first<=p.threshold)return first;
- const gain=existing*p.threshold-p.step;
- if(gain<=0)return null;
- const tiers=Math.max(0,Math.ceil((need-existing*p.threshold)/gain-1e-10));
- return Math.ceil((need+tiers*p.step)/existing-1e-10);
+ const peak=k=>matureNet(k*width);
+ let lo=1,hi=1;
+ while(peak(hi)<goal){
+  if(peak(hi+1)<=peak(hi)||hi>1e9/width)return null;
+  lo=hi+1;hi*=2;
+  if(peak(hi)<goal&&peak(hi+1)<=peak(hi)){
+   let l=lo,r=hi;
+   while(l<r){const k=Math.floor((l+r)/2);if(peak(k+1)>peak(k))l=k+1;else r=k}
+   hi=l;if(peak(hi)<goal)return null;
+  }
  }
- const effective=p.new?(p.marketing+p.tools)/p.new+p.cac:null;
+ while(lo<hi){const k=Math.floor((lo+hi)/2);if(peak(k)>=goal)hi=k;else lo=k+1}
+ lo=(hi-1)*width+1;hi*=width;
+ while(lo<hi){const k=Math.floor((lo+hi)/2);if(matureNet(k)>=goal)hi=k;else lo=k+1}
+ return lo;
+ }
+ const effective=p.new?(p.marketing+months[0].tools)/p.new+p.cac:null;
  let balance=effective==null?null:-p.launch*rate-effective,payback=null;
  if(balance!=null)for(let i=1;i<=120;i++){
  balance+=(existing+(p.ads-(i===1?p.first:i===2?p.second:p.ads))*fp)*retain**(i-1);
@@ -350,7 +460,10 @@ window.financeConsole=function(root,d){
  const menus=()=>'<div class="tools">'+Object.keys(presets).map(k=>button(k,'preset',k,scenario===k?'active':'sub')).join('')+button('Reset','preset','Expected','sub')+'</div>';
  const scenarioControl=()=>'<div class="tools"><label>Scenario name<input id="scenarioName" maxlength="40" placeholder="My forecast"></label>'+button('Save scenario','save','','active')+(saved.length?select('Saved scenarios','saved',['Choose…',...saved.map(x=>x.name)],'Choose…')+button('Remove selected','remove','','sub'):'')+'</div><p id="feedback" role="status"></p>';
  function forecast(){
- return note('Planning scenario · assumes paying properties. The media budget starts from '+campaignWindow+'. Tools start from monthly rates reviewed '+toolsDate+'. '+toolGaps()+' Unknown fees, overhead, photo costs and later ads start at zero. Fill in the missing rates before relying on contribution.')+menus()+editor()+scenarioControl()+'<div id="results">'+results()+'</div>';
+ if(!schedule.length)return termWarning();
+ return head('Plan budget · next full month',go('Review plan details →',5))+
+ tiles([['Plans · '+firstMonth.month,money(add(firstMonth.lines)),'Before scenario edits'],['Shared platform',money(firstMonth.platform),'Including prepaid terms'],['Production + delivery',money(firstMonth.production+firstMonth.delivery),'Before included usage offsets'],['Corporate tools',money(firstMonth.marketing),'Changes weighted by days active']])+
+ termWarning()+note('Month 1 starts '+firstMonth.month+'. The media budget starts from '+campaignWindow+'. Changing a plan amount holds that category flat. Reset restores scheduled renewals. Saved scenarios use the revised model. Earlier cash-based scenarios stay on this device separately.')+menus()+editor()+scenarioControl()+'<div id="results">'+results()+'</div>';
  }
  function projection(m){
  if(m.length<2)return '';
@@ -362,14 +475,21 @@ window.financeConsole=function(root,d){
  function results(){
  csv=[['Forecast · USD',scenario,'Source edition',d.edition],...provenance,...fields.map(([k,l])=>[l,plan[k]]),[]];
  const m=model(plan),mm=m.months;
+ csv.push(['Plan schedule', 'Component','Effective','Amount','Duration','Unit','Review date','Evidence'],...terms.map(t=>[nameOf(t.vendor),t.component,t.starts,t.amount,t.duration,t.unit,t.review_on,t.evidence]),[]);
  let h=tiles([['Month 1 revenue',money(m.gross),fmt(m.n,0)+' paying properties'],['Operating contribution',money(m.net),pct(div(m.net,m.gross))+' of revenue'],['Break-even',fmt(m.breakEven,0),'Mature properties · no launches'],['Target size',fmt(m.target,0),money(plan.goal)+' / month']]);
- const missing=['photo','service','fee','staff','variable','step','marketing','tools'].filter(k=>!plan[k]).map(k=>fields.find(f=>f[0]===k)[1].replace(/ [\$%]$/,''));
+ const missing=['photo','service','fee','staff','variable','step','marketing','tools','fixed','delivery'].filter(k=>!plan[k]).map(k=>fields.find(f=>f[0]===k)[1].replace(/ [\$%]$/,''));
  if(missing.length)h+=note('Zero assumptions still in this model · '+missing.join(', ')+'. Add your costs before relying on contribution.','amber');
  h+=tiles([['Mature property',money(m.existing),'After variable costs / month'],['Reel after reuse',money(m.reel),'Per finished output'],['Acquisition per launch',money(m.effective),'(Media + tools) ÷ new + extra'],['Expected payback',m.payback?m.payback+' mo':'—','Survival weighted · 120 mo limit']]);
- h+=grid('Month 1 cost bridge','Production|Launches|Property ads|Payment fees|Direct contribution|Company ads + CAC|Marketing tools|Overhead|Net contribution',[[m.servicing,m.build,m.ads,m.pay,m.contribution,m.marketing,m.tools,m.over,m.net].map(money)]);
+ h+=grid('Monthly plan budget · current scenario','Month|Platform|Production plans|Delivery|Marketing tools|Total plans|Already in production|Additional operating costs',mm.map(x=>{
+  const plans=x.platform+add(x.costs,'minimum')+x.delivery+x.tools;
+  return [x.month,...[x.platform,add(x.costs,'minimum'),x.delivery,x.tools,plans,add(x.costs,'covered'),plans-add(x.costs,'covered')].map(money)]
+ }));
+ h+=grid('Month 1 cost bridge','Production|Launches|Property ads|Payment fees|Direct contribution|Company ads + CAC|Marketing tools|Platform and staff|Delivery|Plan remainder|Net contribution',[[m.servicing,m.build,m.ads,m.pay,m.contribution,m.marketing,m.tools,m.over,m.delivery,m.capacity,m.net].map(money)]);
+ h+=grid('Production subscriptions · month 1','Provider|Plan|In builds and Reels|Covered by plan|Added to forecast',m.costs.map(c=>[nameOf(c.vendor),...[c.minimum,c.usage,c.covered,c.usd].map(money)]));
+ h+=note('Added cost equals the plan minimum less covered production. Usage follows the measured vendor mix for launches and Reels. Reuse reduces motion first. Unused credits may roll over. Top-ups are funding. Adjust social delivery as connections grow.');
  h+=projection(mm);
- h+=grid('Monthly projection · '+scenario,'Month|Active|Churned|Revenue|Builds|Content|Property ads|Fees|Company ads + CAC|Marketing tools|Overhead|Contribution|Cumulative',mm.map(x=>[x.i,fmt(x.n,1),fmt(x.lost,1),...[x.gross,x.build,x.servicing,x.ads,x.pay,x.marketing,x.tools,x.over,x.net,x.total].map(money)]));
- h+=grid('Scale comparison · mature portfolio','Properties|Monthly revenue|Annualized|Servicing|Property media|Corporate ads|Marketing tools|Platform + staff|Processing|Net / month|Margin',[100,500,1000,5000].map(base=>{const x=model({...plan,base,new:0,months:1});return [fmt(base,0),...[x.gross,x.gross*12,x.servicing,x.ads,x.marketing,x.tools,x.over,x.pay,x.net].map(money),pct(div(x.net,x.gross))]}));
+ h+=grid('Monthly projection · '+scenario,'Month|Active|Churned|Revenue|Builds|Content|Property ads|Fees|Company ads + CAC|Marketing tools|Platform and staff|Delivery|Plan remainder|Contribution|Cumulative',mm.map(x=>[x.month,fmt(x.n,1),fmt(x.lost,1),...[x.gross,x.build,x.servicing,x.ads,x.pay,x.marketing,x.tools,x.over,x.delivery,x.capacity,x.net,x.total].map(money)]));
+ h+=grid('Scale comparison · mature portfolio','Properties|Monthly revenue|Annualized|Servicing|Property media|Corporate ads|Marketing tools|Platform + staff|Delivery|Plan remainder|Processing|Net / month|Margin',[100,500,1000,5000].map(base=>{const x=model({...plan,base,new:0,months:1});return [fmt(base,0),...[x.gross,x.gross*12,x.servicing,x.ads,x.marketing,x.tools,x.over,x.delivery,x.capacity,x.pay,x.net].map(money),pct(div(x.net,x.gross))]}));
  h+=grid('Compare plans','Scenario|Horizon|Price after discounts|Month 1 revenue|Month 1 contribution|Horizon total|Mature break-even', [{name:'Current inputs',plan},...Object.entries(presets).map(([name,plan])=>({name,plan})),...saved].map(x=>{let a=model(x.plan);return [x.name,x.plan.months,money(a.billed),money(a.gross),money(a.net),money(a.total),fmt(a.breakEven,0)]}));
  return h+note('Month 1 starts with established properties plus new launches. Churn applies from month 2. New cohorts use first and second month ad budgets before ongoing media. Reuse reduces the avoidable motion portion only. Break-even excludes growth and churn. Dashes indicate an unavailable or unreachable result. Saved scenarios stay on this device.');
  }
@@ -380,7 +500,7 @@ window.financeConsole=function(root,d){
  if(useSnapshot()&&propertyRows(currentAds,property).length)months.add(mediaMonth);
  const report=[...months].sort().map(k=>{const v=a.filter(x=>x.day.startsWith(k)),m=r.filter(x=>x.day.startsWith(k));
  return [k,money(known(v.filter(x=>x.phase==='Launch'))),money(known(v.filter(x=>x.phase==='Prior'))),money(known(v.filter(x=>x.phase==='Service'))),money(direct(v)),money(k===mediaMonth&&useSnapshot()?media(property):known(m)),add(v,'n'),add(v,'gaps')]});
- return (property===ALL?grid('Corporate marketing · separate from property work','Category|Period|USD',[
+ return (property===ALL?termReport()+grid('Corporate marketing · separate from property work','Category|Period|USD',[
  ['Net company ads in selection',mediaLabel(),money(mtd()?knownMedia:null)],
  ['Tool payments including credits',from+' to '+to,money(toolMoney())],
  ['Corporate ad payments',from+' to '+to,money(known(mediaCash()))],['Corporate marketing payments',from+' to '+to,money(companyPaid())],
@@ -430,7 +550,7 @@ window.financeConsole=function(root,d){
  return head('Model assumptions',go('Edit forecast →',7))+grid('Planning inputs','Assumption|Baseline|Current',fields.map(([k,label])=>[label,defaults[k],plan[k]]))+
  box(head('How to read these numbers')+
  note('Recorded amounts come from metered requests priced at available rates. Unpriced events are excluded from dollar sums and reported separately. Charges, credit funding and provider delivery are separate measures.')+
- note('Illustrative inputs include 100 existing paying properties, five new properties per month, 2% churn and $279 list price. Corporate ads and shared overhead start from '+campaignWindow+' records without extrapolation. Marketing tools use recurring rates reviewed '+toolsDate+'. These are editable assumptions, not observed monthly totals.')+
+ note('Illustrative inputs include 100 existing paying properties, five new properties per month, 2% churn and $279 list price. Corporate ads use '+campaignWindow+' without extrapolation. Operating assumptions use the next full month of subscription coverage, reviewed '+toolsDate+'.')+
  note('Expenses use measured production costs. Absolute creation windows run from the launch-day build start to go-live. Component prices include recoveries in that window. An older build lacks motion evidence. An external sync reads aggregate activity. Campaigns, receipts and Stripe each retain their own evidence dates.')+
  note('Financial data is private. Scenario inputs save locally on this browser only. Use Export CSV to preserve assumptions and results.'))+
  grid('Source windows','Source|Coverage|Treatment',[
