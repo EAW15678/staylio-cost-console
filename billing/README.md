@@ -20,3 +20,5 @@ The report uses Eastern time for ledger events and provider dates for ad history
 For Stripe use --stripe with STRIPE_ACCOUNT and a complete, deduplicated balance_transactions export for the account and reporting days. Merge pages before import. Only an account digest, fee type, date, currency and cents reach Test. Read fees from transaction fee fields and standalone fee movements. Never add a dashboard fee estimate to the same record. Repeat the entire affected day for corrections. Investigate omitted categories and full reversals manually.
 
 After the controls migration, apply the processor migration followed by the operator grant. The Test project database administrator can assume the importer role for the duration of an import. The web service and authenticated accounts have no import permission.
+
+The Test alerts migration adds the private check_alerts function. schedule_test.sql enables daily checks at 13:15 UTC in Test. Only property-linked exceptions create employee work items. Company-only gaps remain visible to financial readers in the console. Disable the Test schedule with cron.unschedule('cost-console-test-daily') before retiring this integration.
