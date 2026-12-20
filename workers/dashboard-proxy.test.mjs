@@ -34,6 +34,20 @@ test('forwards a signed-in workflow request with private response headers', asyn
   assert.equal(options.headers['Cache-Control'], 'no-store');
 });
 
+test('requires the same staff Access audience on both configured hosts', async (t) => {
+  const upstream = t.mock.method(globalThis, 'fetch', () => Response.json({ rows: [] }));
+  const migrationEnv = { ...env, STAFF_HOSTS: 'console.staylio.ai, console.upliftstays.com' };
+  for (const host of ['console.staylio.ai', 'console.upliftstays.com']) {
+    const request = new Request(`https://${host}/metrics/summary`);
+    assert.equal((await worker.fetch(request, migrationEnv, {})).status, 403);
+    assert.equal((await worker.fetch(request, migrationEnv, { access: { aud: 'other-app' } })).status, 403);
+    assert.equal((await worker.fetch(request, migrationEnv, staff)).status, 200);
+  }
+  const legacySetting = new Request('https://staff.example.com/metrics/summary');
+  assert.equal((await worker.fetch(legacySetting, migrationEnv, staff)).status, 404);
+  assert.equal(upstream.mock.callCount(), 2);
+});
+
 test('refuses missing upstream credentials and non-reporting requests', async (t) => {
   const upstream = t.mock.method(globalThis, 'fetch', () => Response.json({ rows: [] }));
   const request = new Request('https://staff.example.com/metrics/summary');
