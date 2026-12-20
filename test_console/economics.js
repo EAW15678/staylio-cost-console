@@ -111,6 +111,19 @@ window.financeConsole=function(root,d){
  h+=tiles([['Net subscription cash',money(known(c,'amount')),'After refunds · excludes $1 test',6],['Unpriced records',fmt(add(r,'gaps'),0),'Includes possible duplicates',9],['Finished in period',reels.length,money(amt)+' in origin costs',3],['Forecast contribution',money(model(plan).net),'Illustrative month 1 · company',7]]);
  return note('Averages use the full reference sample. Date and property filters apply to recorded activity below.','compact')+h;
  }
+ function deliveryBreakdown(company=false){
+ const prefix='Account display · ';
+ const records=d.controls.filter(x=>x.vendor==='zernio'&&x.end_day>=from&&x.start_day<=to);
+ const rows=records.filter(x=>x.scope.startsWith(prefix)).map(x=>({...x,name:x.scope.slice(prefix.length)}));
+ if(!rows.length)return '';
+ const totals=records.filter(x=>['Delivery estimate','Delivery summary'].includes(x.scope));
+ const focus=company||property===ALL?rows:owned(rows,property);
+ const rollup=company||property===ALL?grid('Zernio · account reconciliation','Period|Source|Account rows|Net cycle|Rounding difference',totals.map(x=>{
+ const all=rows.filter(y=>y.start_day===x.start_day&&y.end_day===x.end_day);
+ return [x.start_day+' – '+x.end_day,x.scope,money(known(all)),money(x.usd),money(add(all)-x.usd)]})):'';
+ return rollup+grid('Zernio · social delivery by property','Property|From|Through|Provider display|Evidence',focus.map(x=>[x.name,x.start_day,x.end_day,money(x.usd),x.basis]))+
+ note('These are full cycles that overlap the selection. Displayed account amounts are rounded. The net bill is the control. The account rows are shown separately until exact allocations are available.');
+ }
  function lifecycle(){
  const selected=property===ALL?names:[property];
  let h=note('Launch runs from the go-live day’s onboarding start through publication, including recovery. Earlier experiments stay separate. Select a property to follow it over time.');
@@ -121,7 +134,7 @@ window.financeConsole=function(root,d){
  return [stage[k]||k,...a.map(x=>money(f(x))),money(mean(cohort.map(f).filter(x=>x!=null)))]}));
  h+=note('Hero includes concept, direction, motion, voice, music and assembly. The average for each component uses only properties with a recorded amount. Image analysis has unresolved prices.');
  h+=grid('Selected period · production detail','Activity|Stage|Vendor|Service|Quantity|Unit|Records|Unpriced|Cost',by(r,x=>[x.component,x.phase,x.vendor,x.part,x.unit].join('|')).sort((a,b)=>add(b[1])-add(a[1])).map(([,v])=>[v[0].component,v[0].phase,nameOf(v[0].vendor),v[0].part,fmt(add(v,'units')),v[0].unit,add(v,'n'),add(v,'gaps'),money(known(v))]));
- h+=reelTable();h+=grid('Publishing · selected dates','Property|Network|Format|Posts|Receipts',by(match(d.pub),x=>[x.name,x.platform,x.kind].join('|')).map(([,v])=>[v[0].name,v[0].platform,v[0].kind,add(v,'n'),add(v,'receipts')]));
+ h+=deliveryBreakdown();h+=reelTable();h+=grid('Publishing · selected dates','Property|Network|Format|Posts|Receipts',by(match(d.pub),x=>[x.name,x.platform,x.kind].join('|')).map(([,v])=>[v[0].name,v[0].platform,v[0].kind,add(v,'n'),add(v,'receipts')]));
  return h;
  }
  function reelTable(){
@@ -261,7 +274,7 @@ window.financeConsole=function(root,d){
  note('Cash contribution is provisional. Only a matched payment gives a revenue figure. Hidden or unmatched receipts, missing costs, unallocated fees and ad funding can change the result. No list-price revenue is assumed.','amber')+
  button(overhead?'Remove shared expense illustration':'Illustrate shared payments by live days','allocate','','sub')+
  grid('Property cash contribution · selected dates','Property|Gross|Refunds|Net|Work|Media|Processing|Contribution|Margin|Shared¹|After share¹',names.filter(p=>p===property||property===ALL).map(propertyProfit),pick)+
- note('¹ Optional scenario across '+den+' calendar days since launch in the selected window, split across all four properties. This is a cash illustration, not an invoice allocation. Cost of acquisition stays at company level.')+
+ note('¹ Optional scenario across '+den+' calendar days since launch in the selected window, split across the portfolio. This is an illustrative cash allocation. Cost of acquisition stays at company level.')+
  grid('Net cash and direct activity over time','Month|Subscription cash|Work|Property media|Processing|Running cash less costs¹',cashHistory(r,linked))+
  note('¹ Subtracts recorded work and media from matched cash accrued in the selection. A running figure appears only once a payment is present. This excludes unmapped costs, shared expenses and corporate advertising.')+
  grid('Stripe activity · company-wide · '+stripeTime,'Date|Assignment|Activity|Cash|Fee',fees().map(x=>[x.day,x.name||(x.trial?'Test payment':'Company'),x.type.replaceAll('_',' '),money(x.amount),money(x.fee)]))+
@@ -351,9 +364,11 @@ window.financeConsole=function(root,d){
  return h+note('Month 1 starts with established properties plus new launches. Churn applies from month 2. New cohorts use first and second month ad budgets before ongoing media. Reuse reduces the avoidable motion portion only. Break-even excludes growth and churn. Dashes indicate an unavailable or unreachable result. Saved scenarios stay on this device.');
  }
  function reports(){
- const a=match(all),group=(rows)=>by(rows,x=>x.day.slice(0,7)).sort();
+ const a=match(all);
  const r=range(d.ads).filter(scope);
- const report=group(a).map(([k,v])=>{const m=r.filter(x=>x.day.startsWith(k));
+ const months=new Set([...a,...r].map(x=>x.day.slice(0,7)));
+ if(useSnapshot()&&propertyRows(currentAds,property).length)months.add(mediaMonth);
+ const report=[...months].sort().map(k=>{const v=a.filter(x=>x.day.startsWith(k)),m=r.filter(x=>x.day.startsWith(k));
  return [k,money(known(v.filter(x=>x.phase==='Launch'))),money(known(v.filter(x=>x.phase==='Prior'))),money(known(v.filter(x=>x.phase==='Service'))),money(direct(v)),money(k===mediaMonth&&useSnapshot()?media(property):known(m)),add(v,'n'),add(v,'gaps')]});
  return (property===ALL?grid('Corporate marketing · separate from property work','Category|Period|USD',[
  ['Net company ads in selection',mediaLabel(),money(mtd()?knownMedia:null)],
@@ -363,6 +378,7 @@ window.financeConsole=function(root,d){
  ['Known planning subtotal',campaignWindow+' media + one month of tools',money(referenceTotal)]])+
  mediaBridge(corp)+
  grid('Corporate tools · payment and planning detail','Name|Type|Net paid in selection|Monthly rate|Evidence',marketing.map(x=>[x.label,x.kind,money(known(range(toolBills).filter(b=>b.vendor===x.vendor),'amount')),money(x.monthly),x.note])):'')+
+ deliveryBreakdown()+
  grid('Monthly cost history','Month|Launch|Prior work|Service|Production|Property media|Events|Unpriced',report)+
  grid('Workflow costs','Workflow|Provider|Service|Units|Measure|Recorded USD|Unpriced',by(a,x=>[x.w,x.vendor,x.part,x.unit].join('|')).sort((a,b)=>add(b[1])-add(a[1])).map(([,v])=>[v[0].w,nameOf(v[0].vendor),v[0].part,fmt(add(v,'units')),v[0].unit,known(v)?.toFixed(8),add(v,'gaps')]))+
  grid('Daily property ledger','Day|Property|Stage|Workflow|Provider|Part|Recovery tag|Units|Measure|Events|Missing|USD',a.map(x=>[x.day,x.name,x.phase,x.w,x.vendor,x.part,x.repair?'Yes':'',x.units,x.unit,x.n,x.gaps,x.usd]),pick);
@@ -375,11 +391,12 @@ window.financeConsole=function(root,d){
  mediaBridge(corp)+
  grid('Historical ad controls','Property|From|Through|Daily placements|Reported control|Ad count|Difference|Receipts in selection',by(d.audit,x=>x.property).map(([p,x])=>{let daily=known(owned(d.ads,p).filter(a=>a.day>=x[0].first_day&&a.day<=x[0].last_day));return [p,x[0].first_day,x[0].last_day,money(daily),money(known(x,'control')),x.length,money(daily==null||known(x,'control')==null?null:daily-add(x,'control')),money(known(lines.filter(l=>l.vendor==='meta'&&l.class==='property_ad'&&l.product===p)))]}))+
  note('Provider totals cover complete days. Receipt cutoffs and calendar days differ. Compare the columns separately. Do not add the two measures.')+
+ deliveryBreakdown(true)+
  grid('Unpriced activity · investigate before allocation','Provider|Workflow|Measure|Unpriced|Next check',by(c.filter(x=>x.gaps),x=>[x.vendor,x.w,x.unit].join('|')).map(([,r])=>[nameOf(r[0].vendor),r[0].component,r[0].unit,add(r,'gaps'),({anthropic:'Match request attempts to priced token responses',cloudflare:'Check included delivery verification',resend:'Check included sends',fal:'Match provider task and charged seconds',claid:'Check consumed image credits',cloudflare_r2:'Verify billable object operations'})[r[0].vendor]||'Review provider statement']))+
  note('An unpriced record may be a retry or an included operation. It stays out of dollar totals until verified.')+
  grid('Payment register','Paid|Vendor|Reference|Source|Revision|Amount|Lines',bills.map(b=>[b.paid,toolLabel(b.vendor),b.ref,b.evidence,b.revision,money(b.amount),add(b.lines,'cents')===Math.round(b.amount*100)?'Balanced':'Mismatch']))+
  grid('Vendor coverage','Provider|Category|Property ledger|Unpriced|Payments|Basis|Evidence',vnames.map(x=>{let v=d.vendors.find(y=>y.code===x),r=c.filter(y=>y.vendor===x),b=bills.filter(y=>y.vendor===x);const tool=marketing.find(t=>t.vendor===x);return [toolLabel(x),tool?'Corporate marketing':v?.bucket,money(known(r)),add(r,'gaps'),money(known(b,'amount')),tool?.note||v?.basis,b.length?'Payment evidence':d.controls.some(y=>y.vendor===x)?'Provider check':r.length?'Usage only':'Unverified']}))+
- grid('Provider checks · independent of billed amounts','Provider|From|Through|Scope|Basis|USD|Checked',d.controls.filter(x=>x.end_day>=from&&x.start_day<=to).map(x=>[nameOf(x.vendor),x.start_day,x.end_day,x.scope,x.basis,money(x.usd),x.checked_at.slice(0,10)]));
+ grid('Provider checks · independent of billed amounts','Provider|From|Through|Scope|Basis|USD|Checked',d.controls.filter(x=>x.end_day>=from&&x.start_day<=to&&!x.scope.startsWith('Account display · ')).map(x=>[nameOf(x.vendor),x.start_day,x.end_day,x.scope,x.basis,x.usd!=null&&Math.abs(x.usd*100-Math.round(x.usd*100))>.000001?'$'+fmt(x.usd,Math.min(8,(String(x.usd).split('.')[1]||'').length)):money(x.usd),x.checked_at.slice(0,10)]));
  }
  function settings(){
  return head('Model assumptions',go('Edit forecast →',7))+grid('Planning inputs','Assumption|Baseline|Current',fields.map(([k,label])=>[label,defaults[k],plan[k]]))+
