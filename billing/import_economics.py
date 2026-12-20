@@ -62,9 +62,17 @@ def validate(data):
     for key, columns in FIELDS.items():
         required = set(columns.split())
         allowed = required | ({"cashTime", "toolsTime"} if key == "info" else set()) | ({"name", "clicks", "impressions"} if key == "campaigns" else set())
+        if key in ("entries", "reels"):
+            allowed |= {"sourceUsd", "adjustment"}
+        if key == "entries":
+            allowed |= {"classification", "unpriced", "job", "meter", "sourceUnits"}
         require(isinstance(data[key], list) and data[key], "Missing series " + key)
         for row in data[key]:
             require(required <= row.keys() <= allowed, "Unexpected fields in " + key)
+            if "sourceUsd" in row or "adjustment" in row:
+                require({"sourceUsd", "adjustment"} <= row.keys() and
+                        amount(row["sourceUsd"]) + amount(row["adjustment"]) == amount(row["usd"]),
+                        "Reviewed amount mismatch")
             for value in row.values():
                 require(type(value) in (str, int, float, bool, type(None)), "Unexpected nested data")
                 if isinstance(value, str):
@@ -86,7 +94,7 @@ def validate(data):
         require(sum(r["n"] for r in rows) == control["events"], "Event count mismatch")
         for key, subset in (("usd", rows), ("launch", [r for r in rows if r["phase"] == "Launch"]),
                             ("mtd", [r for r in rows if ("2026-12-01" if "cashTime" in meta else meta["spendStart"]) <= r["day"] <= meta["end"]])):
-            values = [amount(r["usd"]) for r in subset if r["usd"] is not None]
+            values = [amount(r.get("sourceUsd", r["usd"])) for r in subset if r["usd"] is not None]
             expected = None if control[key] is None else amount(control[key])
             require((sum(values) if values else None) == expected, "Source total mismatch " + key)
     for key, fields in (("ads", "name campaign ad day platform"), ("reels", "name creative version"),
