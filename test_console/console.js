@@ -170,7 +170,36 @@ async function reload(){
  if(!r.ok){if([401,403].includes(r.status))logout();throw Error('Report unavailable. Check your employee access and dates.')}
  const result=await r.json();if(id===request)loadData(result);
 }
+let model,mode='finance';
+function modeSwitch(){
+ const show=mode==='finance';
+ $('mode').hidden=!token;
+ $('mode').textContent=show?'Test ledger':'Financial dashboard';
+ $('operational').hidden=show;
+ $('economics').hidden=!show;
+ if(show)model?.draw();
+}
+$('mode').onclick=async()=>{
+ if(mode==='finance'){
+   mode='test';modeSwitch();
+   try{if(!data)await reload()}catch{$('notice').textContent='Test ledger unavailable. Reopen the dashboard.'}
+ }else {mode='finance';modeSwitch()}
+};
+async function getEconomics(){
+ const original=token;
+ const r=await fetch(config.url+'/rest/v1/rpc/cost_console_test_economics',{method:'POST',cache:'no-store',headers:{apikey:config.key,Authorization:'Bearer '+token,'Content-Type':'application/json'},body:'{}'});
+ if(!r.ok)throw Error();
+ const payload=await r.json();
+ if(!token||token!==original)return;
+ model=window.financeConsole($('economics'),payload);
+ $('exit').hidden=false;$('login').hidden=true;$('app').hidden=false;
+ mode='finance';modeSwitch();
+}
 function logout(){
+ model=null;$('mode').hidden=true;$('operational').hidden=false;
+ $('economics').hidden=true;$('economics').replaceChildren();
+ $('economics').onclick=$('economics').oninput=$('economics').onchange=null;
+
  const old=token;token=null;data=null;csv=[];request++;clearTimeout(timer);
  $('app').hidden=true;$('exit').hidden=true;$('login').hidden=false;$('report').replaceChildren();
  $('account').replaceChildren();$('property').replaceChildren();$('notice').textContent='';
@@ -185,7 +214,7 @@ $('auth').onsubmit=async e=>{
   $('pass').value='';if(!r.ok)throw Error();
   const session=await r.json();token=session.access_token;if(!token)throw Error();
   timer=setTimeout(logout,Math.min(1800,session.expires_in||1800)*1000);
-  await reload();
+  await getEconomics();
  }catch{logout();$('error').textContent='Unable to open the Test report. Check your authorized employee sign-in.'}
  finally{b.disabled=false;$('pass').value=''}
 };
