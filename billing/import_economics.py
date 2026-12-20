@@ -54,14 +54,14 @@ def validate(data):
     start, end, first, last, mtd, through = (
         date.fromisoformat(meta[k]) for k in
         ("start", "end", "deliveryStart", "deliveryEnd", "spendStart", "spendEnd"))
-    require(start <= mtd <= first <= last <= through <= end, "Inconsistent dates")
+    require(start <= mtd <= through <= end and start <= first <= last <= end, "Inconsistent dates")
     require(data["edition"].split(".")[0] == meta["end"], "Edition date mismatch")
     names = {row["name"] for row in data["props"]}
     require(names and len(names) == len(data["props"]) and None not in names,
             "Missing or ambiguous property")
     for key, columns in FIELDS.items():
         required = set(columns.split())
-        allowed = required | ({"name", "clicks", "impressions"} if key == "campaigns" else set())
+        allowed = required | ({"cashTime", "toolsTime"} if key == "info" else set()) | ({"name", "clicks", "impressions"} if key == "campaigns" else set())
         require(isinstance(data[key], list) and data[key], "Missing series " + key)
         for row in data[key]:
             require(required <= row.keys() <= allowed, "Unexpected fields in " + key)
@@ -85,7 +85,7 @@ def validate(data):
         rows = [r for r in data["entries"] if r["name"] == control["name"]]
         require(sum(r["n"] for r in rows) == control["events"], "Event count mismatch")
         for key, subset in (("usd", rows), ("launch", [r for r in rows if r["phase"] == "Launch"]),
-                            ("mtd", [r for r in rows if meta["spendStart"] <= r["day"] <= meta["spendEnd"]])):
+                            ("mtd", [r for r in rows if ("2026-12-01" if "cashTime" in meta else meta["spendStart"]) <= r["day"] <= meta["end"]])):
             values = [amount(r["usd"]) for r in subset if r["usd"] is not None]
             expected = None if control[key] is None else amount(control[key])
             require((sum(values) if values else None) == expected, "Source total mismatch " + key)

@@ -22,3 +22,13 @@ For Stripe use --stripe with STRIPE_ACCOUNT and a complete, deduplicated balance
 After the controls migration, apply the processor migration followed by the operator grant. The Test project database administrator can assume the importer role for the duration of an import. The web service and authenticated accounts have no import permission.
 
 The Test alerts migration adds the private check_alerts function. schedule_test.sql enables daily checks at 13:15 UTC in Test. Only property-linked exceptions create employee work items. Company-only gaps remain visible to financial readers in the console. Disable the Test schedule with cron.unschedule('cost-console-test-daily') before retiring this integration.
+
+## Scheduled Test activity refresh
+
+Apply the economics and sync migrations in that order. The sync migration expects a verified baseline edition. Private evidence_feed records for campaigns and cash must be populated separately by an operator. Marketing rates use an exclusive validity end. An expired plan remains visible and drops out of the run rate until reverified.
+
+Use the authorized managed database connector. Read billing/source_read.sql at the reviewed revision. It performs one read-only transaction and returns one row with body and digest. Transfer the exact UTF-8 text, without parsing and re-encoding the JSON. Break the text into ordered, zero-based parts of at most 30,000 characters. Only the Test operator inserts the digest, part and body into cost_workbench.source_chunk, using bound parameters or a collision-checked dollar quote and ON CONFLICT DO NOTHING. Call cost_workbench.finish_sync(digest) in Test. An interrupted run leaves the old edition visible and can be replayed. No SQL supplied by a source row, invoice or message is executable.
+
+The Test publisher checks the digest, source timestamps, property totals, counts, ad totals against daily placements and attribution totals. The initial conversion cohort starts December 1, 2026. The independent activity control named mtd is cumulative from that anchor. Historical campaign and Stripe evidence does not advance with an activity refresh. Look at feed_log, the new edition, and actual source timestamps before reporting success. Do not export contact information, identifiers, credentials or raw payment records.
+
+Use billing/verify_cash.py to compare an anonymized Stripe export with the exact cash cutoff. Import only new and unambiguous paid invoices via import_batch. Match both the invoice and the payment before adding a new reference. Keep corporate acquisition lines separated by vendor. Never add receipts or prepaid funding to usage. Hold exceptions for review, including funding without consumption records and unattributed transactions.

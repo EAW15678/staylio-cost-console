@@ -1,0 +1,89 @@
+-- Read only. Return a single consistent snapshot, with no source IDs or contact details.
+begin read only;
+set local statement_timeout='12s';
+with portfolio as (select p.id,p.name,p.account_id,a.account_type,p.go_live_at live,p.status,p.created_at,
+(select min(r.started_at) from public.runs r where r.property_id=p.id and r.workflow='onboard' and r.run_purpose='build' and (r.started_at at time zone 'America/New_York')::date=(p.go_live_at at time zone 'America/New_York')::date) began
+from public.properties p join public.accounts a on a.id=p.account_id where a.record_scope='customer' and p.go_live_at is not null and p.archived_at is null and p.go_live_at<now()),
+limits as (select (now() at time zone 'America/New_York')::date as today,
+(select max(ends_on) from public.property_reporting_history
+ where kind='paid' and series='total' and platform='all'
+ and ends_on<(now() at time zone 'America/New_York')::date) as last_day),
+paid as (
+ select p.name,h.starts_on,h.ends_on,h.platform,h.currency,h.metrics,h.series,
+ 'Campaign '||dense_rank()over(order by t.campaign_id) campaign,
+ 'Ad '||dense_rank()over(order by t.native_id) ad
+ from public.property_reporting_history h join public.property_reporting_targets t
+ on t.property_id=h.property_id and t.kind=h.kind and t.source_id=h.source_id and t.native_id=h.native_id
+ join portfolio p on p.id=t.property_id
+ where h.kind='paid' and ((h.series='daily' and h.platform<>'all' and h.starts_on=h.ends_on and h.ends_on<=(select last_day from limits))
+ or (h.series='total' and h.platform='all' and h.ends_on=(select last_day from limits)))
+),
+src_props as (
+select name,account_type as kind, 'Portfolio '||dense_rank()over(order by account_id) as portfolio,status,(began at time zone 'America/New_York')::date as began,(live at time zone 'America/New_York')::date as live, (select count(*) from public.billing_slot_assignments b where b.property_id=p.id and b.account_id<>p.account_id) transfers from portfolio p order by name
+),
+src_entries as (
+with e as (select p.name, (c.created_at at time zone 'America/New_York')::date as day,case when c.created_at<p.began then 'Prior' when c.created_at<=p.live then 'Launch' else 'Service' end phase,c.vendor,c.workflow_name w,case when c.workflow_name='social_video' then
+case when c.service like '%employee_repair%' then 'Repair' when c.vendor='fal' then 'Motion' when c.vendor in ('anthropic','openai') then 'Direction & review' when c.vendor='creatomate' then 'Render' when c.vendor='elevenlabs' then 'Audio' else 'Other' end
+else c.service end part, c.total_cost::numeric usd,c.unit_name as unit,c.units::numeric units,
+coalesce(c.generation_reason ~* '(correction|revision|repair|retry|rework)' or c.service ~* '(correction|revision|repair|retry|rework)' or r.run_purpose='recovery',false) repair
+from public.cost_events c join portfolio p on p.id=c.property_id left join public.runs r on r.run_id=c.run_id where c.created_at<now())
+select name,day,phase,w,vendor,part,unit,repair,count(*) n,count(*)filter(where usd is null) gaps,sum(usd)::text usd,sum(units)::text units from e group by 1,2,3,4,5,6,7,8 order by 2,1
+),
+src_ads as (
+select name,starts_on as day,platform,currency,campaign,ad,(metrics->>'spend')::numeric usd,
+(metrics->>'impressions')::int impressions,(metrics->>'link_clicks')::int clicks,
+(metrics->>'landing_page_views')::int views from paid where series='daily' order by 2,1,3,6
+),
+src_reels as (
+with s as (select s.property_id,s.source_video_id,s.source_video_version,min(s.published_at) pub,count(distinct s.id) posts from public.social_posts_legacy s where s.status='published' and s.published_at<now() and s.source_video_id is not null group by 1,2,3), costs as (select c.run_id,c.property_id,sum(c.total_cost::numeric)filter(where c.workflow_name='social_video') usd,count(*)filter(where c.total_cost is null) gaps from public.cost_events c join portfolio p on p.id=c.property_id where c.created_at<now() and c.workflow_name='social_video' group by 1,2)
+select p.name,dense_rank() over(order by v.run_id) as job,dense_rank() over(order by v.video_id) as creative,v.version,v.spec_version as spec,v.status,v.finished_asset_id is not null as finished,(v.created_at at time zone 'America/New_York')::date as day,(s.pub at time zone 'America/New_York')::date as published,s.posts,c.usd,c.gaps from public.social_video_videos v join portfolio p on p.id=v.property_id left join s on s.property_id=p.id and s.source_video_id=v.video_id and s.source_video_version=v.version left join costs c on c.property_id=p.id and c.run_id=v.run_id where v.created_at<now() order by day desc
+),
+src_check as (
+select p.name,count(*) events,sum(c.total_cost::numeric)::text usd,sum(c.total_cost::numeric) filter(where c.created_at between p.began and p.live)::text launch, sum(c.total_cost::numeric) filter(where c.created_at>='2026-12-01 05:00Z'::timestamptz)::text mtd from portfolio p join public.cost_events c on c.property_id=p.id where c.created_at<now() group by 1
+),
+src_visits as (
+select p.name,(s.first_seen_at at time zone 'America/New_York')::date as day,count(*) visits,count(*)filter(where exists(select from public.cta_clicks c where c.visitor_session_id=s.id and c.property_id=p.id and c.redirected and c.cta_type in ('check_availability','book_now') and c.clicked_at>=s.first_seen_at and c.clicked_at<(select ((last_day+1)::timestamp at time zone 'America/New_York') from limits))) intents from portfolio p join public.visitor_sessions s on p.id=s.property_id join public.property_paid_campaign_setup a on a.property_id=p.id and s.utm_campaign='property-'||p.id||'-m'||a.phase where s.utm_medium='paid_social' and s.utm_source in ('fb','ig','facebook','instagram') and exists (select from jsonb_array_elements(a.originals) v where v->>'video_id'=s.utm_content) and s.first_seen_at>='2026-12-10 05:00Z' and s.first_seen_at<(select ((last_day+1)::timestamp at time zone 'America/New_York') from limits) group by 1,2
+),
+src_conversions as (
+select (s.created_at at time zone 'America/New_York')::date as day, count(*) forms, count(authenticated_at) verified,count(completed_at) completed,count(distinct s.account_id) accounts from public.signup_attempts s where s.created_at>='2026-12-01 05:00Z'::timestamptz and s.created_at<now() group by 1
+),
+src_pub as (
+select p.name,(s.published_at at time zone 'America/New_York')::date as day,s.platform,s.content_type as kind,count(*) n,count(s.zernio_post_id) receipts from portfolio p join public.social_posts_legacy s on s.property_id=p.id where s.status='published' and s.published_at<now() group by 1,2,3,4
+),
+src_pmcs as (
+select 'PMC '||row_number()over(order by a.id) as label,count(p.id) properties, count(p.id)filter(where p.go_live_at is not null) launched from public.accounts a left join public.properties p on p.account_id=a.id and p.archived_at is null where a.account_type='pmc' and a.record_scope='customer' and a.archived_at is null group by a.id
+),
+src_budgets as (
+select p.name,c.phase,c.budget_usd as budget,(c.starts_at at time zone 'America/New_York')::date as start,(c.ends_at at time zone 'America/New_York')::date as stop from portfolio p join public.property_paid_campaign_setup c on c.property_id=p.id order by 1,2
+),
+src_sources as (
+select case when coalesce(s.acquisition#>>'{first,gclid}','')<>'' or ((s.acquisition#>>'{first,utm_source}') in ('google','googleads') and s.acquisition#>>'{first,utm_medium}' in ('paid','paid_search','ppc','cpc')) then 'Google Ads' when (s.acquisition#>>'{first,utm_source}') in ('fb','ig','an','facebook','instagram','meta') and s.acquisition#>>'{first,utm_medium}' in ('paid','paid_social','cpc') then 'Meta' else 'Other or unknown' end network, count(*) forms,count(s.authenticated_at) verified,count(distinct s.account_id) accounts from public.signup_attempts s where s.created_at>='2026-12-01 05:00Z'::timestamptz and s.created_at<now() group by 1
+),
+src_boosts as (
+with  vids as (select p.name,p.id, v.video_id,v.version,dense_rank() over(order by v.run_id) as job,dense_rank() over(order by v.video_id) as creative from public.social_video_videos v join portfolio p on p.id=v.property_id where v.created_at<now())
+select v.name,v.job,v.creative,k.phase from vids v join public.property_paid_campaign_setup k on k.property_id=v.id cross join lateral jsonb_array_elements(k.originals) a where a->>'video_id'=v.video_id::text and (a->>'version')::int=v.version order by 1,2
+),
+src_audit as (
+select name as property,split_part(ad,' ',2)::int ad,starts_on first_day,ends_on last_day,currency,
+(metrics->>'spend')::numeric as control from paid where series='total'
+),
+src_window as (
+select now() cutoff,today as "end",last_day as "deliveryEnd", (select min(starts_on) from paid where series='daily') as "deliveryStart" from limits
+),
+extract as (select jsonb_build_object(
+ 'props',(select jsonb_agg(x order by x::text) from src_props x),
+ 'entries',(select jsonb_agg(x order by x::text) from src_entries x),
+ 'ads',(select jsonb_agg(x order by x::text) from src_ads x),
+ 'reels',(select jsonb_agg(x order by x::text) from src_reels x),
+ 'check',(select jsonb_agg(x order by x::text) from src_check x),
+ 'visits',(select jsonb_agg(x order by x::text) from src_visits x),
+ 'conversions',(select jsonb_agg(x order by x::text) from src_conversions x),
+ 'pub',(select jsonb_agg(x order by x::text) from src_pub x),
+ 'pmcs',(select jsonb_agg(x order by x::text) from src_pmcs x),
+ 'budgets',(select jsonb_agg(x order by x::text) from src_budgets x),
+ 'sources',(select jsonb_agg(x order by x::text) from src_sources x),
+ 'boosts',(select jsonb_agg(x order by x::text) from src_boosts x),
+ 'audit',(select jsonb_agg(x order by x::text) from src_audit x),
+ 'window',(select jsonb_agg(x order by x::text) from src_window x))::text as body)
+select body, encode(sha256(convert_to(body,'UTF8')),'hex') as digest from extract;
+rollback;
