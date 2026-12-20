@@ -22,7 +22,11 @@ window.financeConsole=function(root,d){
  const all=d.entries.map(x=>({...x,component:stage[x.w]||x.w,usd:x.usd==null?null:+x.usd})),launch=all.filter(x=>x.phase==='Launch');
  const launches=d.props.map(p=>{const r=owned(launch,p.name);return {...p,day:p.live,rows:r,eligible:['generate_motion','assemble','observe','enhance','landing_page_version'].every(w=>known(r.filter(x=>x.w===w))!=null),usd:known(r),gaps:add(r,'gaps')}});
  const cohort=launches.filter(x=>x.eligible), filmRows=r=>r.filter(x=>film.includes(x.w));
- const billLines=d.bills.flatMap(b=>b.lines.map(x=>({...x,vendor:b.vendor,day:b.paid,usd:x.cents/100})));
+ const billLines=d.bills.flatMap(b=>{
+ const classes=new Set(b.lines.filter(x=>x.class!=='credit'&&x.cents>0).map(x=>x.class));
+ return b.lines.map(x=>({...x,vendor:b.vendor,day:b.paid,usd:x.cents/100,
+ netClass:x.class==='credit'&&classes.size===1?[...classes][0]:x.class}));
+ });
  // Only exact marketing vendor codes are used for company purchases.
  // Keep ad delivery, settlement receipts and purchased credits independent.
  const marketing=(d.marketing||[]).filter(x=>!['meta','google_ads'].includes(x.vendor));
@@ -34,7 +38,7 @@ window.financeConsole=function(root,d){
  const toolBills=d.bills.filter(x=>toolCodes.has(x.vendor)&&!x.lines.some(y=>y.class==='property_ad')).map(b=>({...b,day:b.paid}));
  const monthlyTools=known(marketing,'monthly');
  const pendingTools=marketing.filter(x=>x.monthly==null&&!/^credits?$/i.test(x.kind));
- const shared=x=>!toolCodes.has(x.vendor)&&(x.class==='platform'||x.class==='credit'&&['railway','claude_team'].includes(x.vendor));
+ const shared=x=>!toolCodes.has(x.vendor)&&x.netClass==='platform';
  const reelRows=d.reels.map(v=>({...v,usd:v.usd==null?null:Number(v.usd)}));
  const countJob=(a)=>by(a,x=>x.job).map(([,v])=>v[0]);
  const complete=reelRows.filter(x=>x.finished&&x.usd!=null);
@@ -94,6 +98,9 @@ window.financeConsole=function(root,d){
  let r=match(all),old=prior(),mediaCost=media(property),cost=direct(r),reels=match(unitReels),amt=known(reels);
  const spent=property===ALL&&mtd()?knownMedia:null;
  let h=tiles([['Average launch',money(latestLaunch),cohort.length+' launches with core steps',3],['Average Hero',money(heroAvg),'Included in launch',3],['Finished Reel',money(reelAvg),complete.length+' assets · full history',3],['8 Reels / month',money(burdened*8),'Includes repairs and failures',3]]);
+ const review=d.controls.filter(x=>x.scope==='Attribution review'&&x.start_day<=to&&x.end_day>=from);
+ if(review.length&&property===ALL)h+=box(head('Awaiting attribution',go('Review evidence →',9))+
+ note(review.map(x=>nameOf(x.vendor)+' · '+money(x.usd)).join('  /  ')+'. Excluded from property averages. Provider dates and supporting records are in Reconciliation.','amber'));
  h+=head('Where the money went',go('View cost report →',8));
  h+=tiles([['Property production',money(cost),usdDelta(cost,direct(old)),1],['Property ads',money(mediaCost),periodText(),4],['Corporate ads',money(spent),property!==ALL?'Company only':mediaLabel(),4],['Shared payments',money(property===ALL?known(range(billLines).filter(shared)):null),'Selected company receipts',5]]);
  if(property===ALL){
@@ -249,9 +256,9 @@ window.financeConsole=function(root,d){
  function ownedNetwork(n){return corp.filter(x=>x.network===n)}
  function platform(){
  const l=range(billLines).filter(x=>!toolCodes.has(x.vendor)),z=fees();
- return tiles([['Shared payments',money(known(l.filter(shared))),'Net of linked plan credits'],['Production plans',money(known(l.filter(x=>x.class==='production_plan'))),'Capacity purchased'],['Credit funding',money(known(l.filter(x=>x.class==='prepaid'))),'Separate from usage'],['Payment fees',money(known(z,'fee')),'Stripe · includes test fees']])+
+ return tiles([['Shared payments',money(known(l.filter(shared))),'Net of linked plan credits'],['Production plans',money(known(l.filter(x=>x.netClass==='production_plan'))),'After plan discounts and credits'],['Credit funding',money(known(l.filter(x=>x.class==='prepaid'))),'Separate from usage'],['Payment fees',money(known(z,'fee')),'Stripe · includes test fees']])+
  head('Shared platform costs',go('Corporate tools and credits →',11))+grid('Company purchases · selected payments','Provider|Product|Treatment|Paid|Amount',l.filter(x=>!['acquisition','property_ad'].includes(x.class)).map(x=>[nameOf(x.vendor),x.product,x.class.replaceAll('_',' '),x.day,money(x.usd)]))+
- grid('Service periods · reconcile commitments','Provider|Start|End|Net bill|Direct|Shared|Unused|Unassigned',d.cycles.filter(x=>!toolCodes.has(x.vendor)).map(x=>[nameOf(x.vendor),x.start_day,x.end_day,money(x.net),money(x.direct),money(x.shared),money(x.unused),money(x.net-x.direct-x.shared-x.unused)]))+
+ grid('Service periods · all documented dates','Provider|Reference|Start|End|Net line|Direct|Shared|Unused|Unassigned',d.cycles.filter(x=>!toolCodes.has(x.vendor)).sort((a,b)=>b.start_day.localeCompare(a.start_day)).map(x=>[nameOf(x.vendor),x.ref,x.start_day,x.end_day,money(x.net),money(x.direct),money(x.shared),money(x.unused),money(x.net-x.direct-x.shared-x.unused)]))+
  note('Cash paid for subscriptions and top-ups is shown separately. A plan and usage covered by that plan cannot both be charged to properties. Hosting tiers and unverified capacity are in Reconciliation.');
  }
  function cashHistory(r,linked){
@@ -391,8 +398,8 @@ window.financeConsole=function(root,d){
  const exact=x=>x==null?null:'$'+fmt(x,3);
  const priced=c.filter(x=>x.sourceUsd!=null),unpriced=c.filter(x=>x.unpriced);
  const balances=d.controls.filter(x=>x.scope==='Outstanding balance'&&x.start_day===info.spendStart&&x.end_day===info.spendEnd&&Date.parse(x.checked_at)===Date.parse(info.readTime));
- const pending=d.controls.filter(x=>x.scope==='Attribution review'&&x.end_day>=from&&x.start_day<=to);
- return (pending.length?grid('Account activity awaiting attribution','Provider|Through|Difference|Evidence',pending.map(x=>[nameOf(x.vendor),x.end_day,money(x.usd),x.basis])):'')+
+ const pending=d.controls.filter(x=>['Attribution review','Unallocated clips'].includes(x.scope)&&x.end_day>=from&&x.start_day<=to);
+ return (pending.length?grid('Account activity awaiting attribution','Provider|Through|Type|Amount|Evidence',pending.map(x=>[nameOf(x.vendor),x.end_day,x.scope,x.usd!=null&&Math.abs(x.usd*100-Math.round(x.usd*100))>.000001?exact(x.usd):money(x.usd),x.basis])):'')+
  grid('Advertising balances · '+campaignWindow,'Provider|Corporate|Property|Net spend|Paid|Balance|Difference',by(d.campaigns,x=>x.network).map(([network,rows])=>{
  const v=adVendor[network],balance=balances.find(x=>x.vendor===v)?.usd;
  const paid=known(billLines.filter(x=>x.day>=info.spendStart&&x.day<=info.spendEnd&&x.vendor===v&&['acquisition','property_ad'].includes(x.class)));
